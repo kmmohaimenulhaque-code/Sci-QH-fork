@@ -125,7 +125,7 @@ export function PioneersView({ entries, lang, selectedId }: Props) {
             <ShareImageButton
               className="btn-outline-gold"
               label={t(lang, "shareImage")}
-              downloadLabel={t(lang, "downloadImage")}
+              downloadLabel={t(lang, "downloadImage")} lang={lang}
               title={name}
               reference={`${selected.dates} · ${selected.region}`}
               arabic={selected.arabicName}

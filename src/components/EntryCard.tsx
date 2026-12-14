@@ -275,7 +275,7 @@ export function EntryCard({ entry, lang, related, bookmarked, onToggleBookmark, 
         </a>
         <ShareImageButton
           className="btn-outline-gold"
-          label={t(lang, "shareImage")} downloadLabel={t(lang, "downloadImage")}
+          label={t(lang, "shareImage")} downloadLabel={t(lang, "downloadImage")} lang={lang}
           title={title}
           reference={entryReference(entry, lang)}
           arabic={entry.type === "hadith" ? entry.hadith?.arabic

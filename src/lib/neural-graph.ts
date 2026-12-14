@@ -119,6 +119,77 @@ export function nodeOscillationOffset(
   };
 }
 
+export const MIN_ZOOM = 0.45;
+export const MAX_ZOOM = 3.2;
+
+export function createDefaultCamera(reduced = false): NeuralCamera {
+  return {
+    yaw: 0.35,
+    pitch: -0.18,
+    zoom: 0.9,
+    panX: 0,
+    panY: 0,
+    mode: reduced ? "2d" : "2.5d",
+  };
+}
+
+/**
+ * Clamp panX/panY proportionally to zoom above MIN_ZOOM so the graph origin
+ * cannot drift off-center into a corner when zoomed out. At MIN_ZOOM, pan clamps to (0, 0).
+ */
+export function clampPanToViewport(
+  cam: NeuralCamera,
+  viewportW: number,
+  viewportH: number,
+): NeuralCamera {
+  const safeW = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 800;
+  const safeH = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 600;
+  const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number.isFinite(cam.zoom) ? cam.zoom : 0.9));
+  const zoomAboveMin = Math.max(0, zoom - MIN_ZOOM);
+  const maxPanX = Math.min(safeW * 1.6, zoomAboveMin * safeW * 0.72);
+  const maxPanY = Math.min(safeH * 1.6, zoomAboveMin * safeH * 0.72);
+  const panX = Math.max(-maxPanX, Math.min(maxPanX, Number.isFinite(cam.panX) ? cam.panX : 0));
+  const panY = Math.max(-maxPanY, Math.min(maxPanY, Number.isFinite(cam.panY) ? cam.panY : 0));
+  if (zoom === cam.zoom && panX === cam.panX && panY === cam.panY) return cam;
+  return { ...cam, zoom, panX, panY };
+}
+
+export function projectCameraOrigin(
+  cam: NeuralCamera,
+  viewportW: number,
+  viewportH: number,
+): { x: number; y: number } {
+  return {
+    x: viewportW * 0.5 + cam.panX,
+    y: viewportH * 0.5 + cam.panY,
+  };
+}
+
+export function applyAnchoredZoom(
+  prev: NeuralCamera,
+  nextZoomRaw: number,
+  anchorX: number,
+  anchorY: number,
+  viewportW: number,
+  viewportH: number,
+): NeuralCamera {
+  if (!Number.isFinite(nextZoomRaw) || nextZoomRaw <= 0) return prev;
+  const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoomRaw));
+  const ratio = nextZoom / prev.zoom;
+  const dx = anchorX - viewportW * 0.5 - prev.panX;
+  const dy = anchorY - viewportH * 0.5 - prev.panY;
+  return clampPanToViewport(
+    {
+      ...prev,
+      zoom: nextZoom,
+      panX: prev.panX - dx * (ratio - 1),
+      panY: prev.panY - dy * (ratio - 1),
+    },
+    viewportW,
+    viewportH,
+  );
+}
+
 /**
  * Cursor-centered wheel zoom (plain wheel or ctrl/meta pinch-wheel),
  * ignoring horizontal deltaX drift so the page/canvas never scrolls horizontally.
@@ -134,17 +205,169 @@ export function applyWheelZoom(
   if (!Number.isFinite(deltaY) || deltaY === 0) return prev;
   const clampedDelta = Math.max(-160, Math.min(160, deltaY));
   const factor = Math.exp(-clampedDelta * 0.0022);
-  const nextZoom = Math.min(3.2, Math.max(0.45, prev.zoom * factor));
-  if (nextZoom === prev.zoom) return prev;
-  const ratio = nextZoom / prev.zoom;
-  const dx = cursorX - viewportW * 0.5 - prev.panX;
-  const dy = cursorY - viewportH * 0.5 - prev.panY;
+  return applyAnchoredZoom(prev, prev.zoom * factor, cursorX, cursorY, viewportW, viewportH);
+}
+
+export function applyCenterZoom(
+  prev: NeuralCamera,
+  factor: number,
+  viewportW: number,
+  viewportH: number,
+): NeuralCamera {
+  return applyAnchoredZoom(prev, prev.zoom * factor, viewportW * 0.5, viewportH * 0.5, viewportW, viewportH);
+}
+
+export function applyPinchZoom(
+  prev: NeuralCamera,
+  prevDist: number,
+  nextDist: number,
+  midX: number,
+  midY: number,
+  viewportW: number,
+  viewportH: number,
+): NeuralCamera {
+  if (!Number.isFinite(prevDist) || !Number.isFinite(nextDist) || prevDist <= 0 || nextDist <= 0) {
+    return prev;
+  }
+  return applyAnchoredZoom(prev, prev.zoom * (nextDist / prevDist), midX, midY, viewportW, viewportH);
+}
+
+export function applyCameraPan(
+  prev: NeuralCamera,
+  dx: number,
+  dy: number,
+  viewportW: number,
+  viewportH: number,
+): NeuralCamera {
+  return clampPanToViewport(
+    { ...prev, panX: prev.panX + dx, panY: prev.panY + dy },
+    viewportW,
+    viewportH,
+  );
+}
+
+export interface PointerGestureState {
+  pointers: Map<number, { x: number; y: number }>;
+  pinchDist: number | null;
+  dragActive: boolean;
+  dragMoved: boolean;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+}
+
+export function createPointerGestureState(): PointerGestureState {
   return {
-    ...prev,
-    zoom: nextZoom,
-    panX: prev.panX - dx * (ratio - 1),
-    panY: prev.panY - dy * (ratio - 1),
+    pointers: new Map(),
+    pinchDist: null,
+    dragActive: false,
+    dragMoved: false,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
   };
+}
+
+export function handleGesturePointerDown(state: PointerGestureState, pointerId: number, x: number, y: number): void {
+  state.pointers.set(pointerId, { x, y });
+  if (state.pointers.size === 1) {
+    state.dragActive = true;
+    state.dragMoved = false;
+    state.startX = x;
+    state.startY = y;
+    state.lastX = x;
+    state.lastY = y;
+    state.pinchDist = null;
+  } else if (state.pointers.size >= 2) {
+    // Two-pointer pinch: stop single-pointer drag/rotate and initialize pinchDist once
+    state.dragActive = false;
+    state.dragMoved = true;
+    const pts = Array.from(state.pointers.values());
+    state.pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+  }
+}
+
+export function handleGesturePointerMove(
+  state: PointerGestureState,
+  pointerId: number,
+  x: number,
+  y: number,
+  camera: NeuralCamera,
+  rect: { left: number; top: number; width: number; height: number },
+  panMode: boolean,
+): { camera: NeuralCamera; moved: boolean; pinched: boolean } {
+  if (!state.pointers.has(pointerId)) {
+    return { camera, moved: false, pinched: false };
+  }
+  state.pointers.set(pointerId, { x, y });
+
+  if (state.pointers.size >= 2) {
+    const pts = Array.from(state.pointers.values());
+    const p1 = pts[0];
+    const p2 = pts[1];
+    // CRITICAL ORDER: read prev BEFORE computing/storing next
+    const prev = state.pinchDist;
+    const next = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    let nextCam = camera;
+    if (prev !== null && prev > 0 && next > 0) {
+      const midX = (p1.x + p2.x) * 0.5 - rect.left;
+      const midY = (p1.y + p2.y) * 0.5 - rect.top;
+      nextCam = applyPinchZoom(camera, prev, next, midX, midY, rect.width, rect.height);
+    }
+    state.pinchDist = next;
+    state.dragMoved = true;
+    return { camera: nextCam, moved: true, pinched: true };
+  }
+
+  if (!state.dragActive) {
+    return { camera, moved: false, pinched: false };
+  }
+
+  const dx = x - state.lastX;
+  const dy = y - state.lastY;
+  if (Math.hypot(x - state.startX, y - state.startY) > 6) {
+    state.dragMoved = true;
+  }
+  state.lastX = x;
+  state.lastY = y;
+  if (!state.dragMoved) {
+    return { camera, moved: false, pinched: false };
+  }
+
+  // Single-pointer drag/rotate never touches state.pinchDist
+  const nextCam =
+    panMode || camera.mode === "2d"
+      ? applyCameraPan(camera, dx, dy, rect.width, rect.height)
+      : {
+          ...camera,
+          yaw: camera.yaw + dx * 0.007,
+          pitch: Math.max(-1.2, Math.min(1.2, camera.pitch + dy * 0.007)),
+        };
+  return { camera: nextCam, moved: true, pinched: false };
+}
+
+export function handleGesturePointerUp(
+  state: PointerGestureState,
+  pointerId: number,
+): { wasTap: boolean } {
+  state.pointers.delete(pointerId);
+  if (state.pointers.size < 2) {
+    state.pinchDist = null;
+  }
+  if (state.pointers.size === 1) {
+    // Re-anchor remaining pointer without causing a jump or tap
+    const [rem] = Array.from(state.pointers.values());
+    state.dragActive = true;
+    state.dragMoved = true;
+    state.lastX = rem.x;
+    state.lastY = rem.y;
+    return { wasTap: false };
+  }
+  const wasTap = state.dragActive && !state.dragMoved;
+  state.dragActive = false;
+  return { wasTap };
 }
 
 /**
@@ -497,6 +720,9 @@ export function projectAndCullFrame(
     focusMode: boolean;
     timeMs?: number;
     oscillationEnabled?: boolean;
+    maxNodes?: number;
+    maxEdges?: number;
+    maxLabels?: number;
   },
 ): {
   projected: ProjectedNode[];
@@ -568,14 +794,15 @@ export function projectAndCullFrame(
   };
 
   candidates.sort((a, b) => priorityScore(b) - priorityScore(a));
-  const projected = candidates.slice(0, HARD_MAX_DRAWN_NODES);
+  const nodeLimit = Math.min(HARD_MAX_DRAWN_NODES, opts.maxNodes ?? HARD_MAX_DRAWN_NODES);
+  const projected = candidates.slice(0, nodeLimit);
   // Paint back-to-front by depth
   projected.sort((a, b) => a.depth - b.depth);
 
   const projectedMap = new Map(projected.map((p) => [p.node.id, p]));
 
   // Edge culling strictly capped at min(tierCfg.maxEdges, HARD_MAX_DRAWN_EDGES)
-  const edgeLimit = Math.min(tierCfg.maxEdges, HARD_MAX_DRAWN_EDGES);
+  const edgeLimit = Math.min(tierCfg.maxEdges, HARD_MAX_DRAWN_EDGES, opts.maxEdges ?? HARD_MAX_DRAWN_EDGES);
   const edges: NeuralEdge[] = [];
   for (const e of graph.edges) {
     if (edges.length >= edgeLimit) break;
@@ -587,7 +814,7 @@ export function projectAndCullFrame(
   }
 
   // Screen-space label collision grid capped at min(tierCfg.maxLabels, HARD_MAX_DRAWN_LABELS)
-  const labelLimit = Math.min(tierCfg.maxLabels, HARD_MAX_DRAWN_LABELS);
+  const labelLimit = Math.min(tierCfg.maxLabels, HARD_MAX_DRAWN_LABELS, opts.maxLabels ?? HARD_MAX_DRAWN_LABELS);
   const cellW = width < 480 ? 76 : 84;
   const cellH = width < 480 ? 28 : 30;
   const occupied = new Set<string>();

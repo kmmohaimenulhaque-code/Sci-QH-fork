@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { Entry } from "../lib/types";
 import { fmtNum, t, type LangCode } from "../lib/i18n";
 import { href } from "../lib/router";
+import { dataUrlToBlob, saveImageBlob } from "../lib/share-image";
 import { entryReference } from "../lib/taxonomy";
 import { entryTitle, useLocaleContent } from "../lib/locale-content";
 import { LESSER_KNOWN_GEMS } from "../lib/gems";
@@ -102,12 +103,8 @@ export function HalaqahView({ entries, lang, token }: Props) {
 
   const downloadQr = () => {
     if (!qrDataUrl) return;
-    const a = document.createElement("a");
-    a.href = qrDataUrl;
-    a.download = `halaqah-${encodeHalaqahPack(packTitle, selectedIds).slice(0, 12)}-qr.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const fileName = `halaqah-${encodeHalaqahPack(packTitle, selectedIds).slice(0, 12)}-qr.png`;
+    saveImageBlob(dataUrlToBlob(qrDataUrl), fileName, { title: packTitle }).catch(() => undefined);
   };
 
   return (

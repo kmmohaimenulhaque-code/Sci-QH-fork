@@ -527,3 +527,131 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
 
   return canvasToPngBlob(canvas);
 }
+
+export type SaveImageResult =
+  | { status: "shared" }
+  | { status: "cancelled" }
+  | { status: "downloaded" }
+  | { status: "fallback-preview"; previewUrl: string; fileName: string };
+
+export function canShareImageFiles(nav: Pick<Navigator, "share" | "canShare"> | undefined = typeof navigator !== "undefined" ? navigator : undefined): boolean {
+  if (!nav || typeof nav.share !== "function" || typeof nav.canShare !== "function") return false;
+  try {
+    const probe = typeof File !== "undefined" ? new File([""], "share-card.png", { type: "image/png" }) : (new Blob([""], { type: "image/png" }) as unknown as File);
+    return nav.canShare({ files: [probe] });
+  } catch {
+    return false;
+  }
+}
+
+export function isMobileOrTouchDevice(): boolean {
+  if (typeof navigator === "undefined" && typeof window === "undefined") return false;
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  if (/Android|iPhone|iPad|iPod|Mobile|wv|WebView/i.test(ua)) return true;
+  try {
+    if (typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)")?.matches) return true;
+  } catch { /* ignore */ }
+  return typeof navigator !== "undefined" && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader !== "undefined") {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error("Could not read image blob"));
+      };
+      reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+      reader.readAsDataURL(blob);
+      return;
+    }
+    blob.arrayBuffer().then((buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const b64 = typeof btoa === "function" ? btoa(bin) : Buffer.from(bytes).toString("base64");
+      resolve(`data:${blob.type || "image/png"};base64,${b64}`);
+    }, reject);
+  });
+}
+
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, payload = ""] = dataUrl.split(",");
+  const mimeMatch = /data:([^;]+)/.exec(header);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const bin = atob(payload);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+export interface SaveImageDeps {
+  nav?: Pick<Navigator, "share" | "canShare" | "userAgent" | "maxTouchPoints">;
+  isMobile?: () => boolean;
+  openWindow?: (url: string, target?: string, features?: string) => unknown;
+  triggerDesktopDownload?: (blob: Blob, fileName: string) => void;
+}
+
+function defaultDesktopDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/**
+ * Cross-platform image saver:
+ * 1. Native Web Share sheet with file when supported.
+ * 2. On mobile/touch/WebView where <a download> is ignored, opens a data URL tab
+ *    AND returns { status: "fallback-preview", previewUrl } for an inline long-press modal.
+ * 3. On desktop, triggers <a download>.
+ */
+export async function saveImageBlob(
+  blob: Blob,
+  fileName: string,
+  shareMeta?: { title?: string; text?: string },
+  deps: SaveImageDeps = {},
+): Promise<SaveImageResult> {
+  if (!blob || blob.size === 0) {
+    throw new Error("Empty image blob");
+  }
+  const nav = deps.nav ?? (typeof navigator !== "undefined" ? navigator : undefined);
+  if (canShareImageFiles(nav) && nav?.share) {
+    const file = typeof File !== "undefined" ? new File([blob], fileName, { type: blob.type || "image/png" }) : (blob as unknown as File);
+    try {
+      await nav.share({
+        files: [file],
+        title: shareMeta?.title,
+        text: shareMeta?.text,
+      });
+      return { status: "shared" };
+    } catch (err) {
+      const name = err && typeof err === "object" && "name" in err ? (err as { name: string }).name : "";
+      if (name === "AbortError") {
+        return { status: "cancelled" };
+      }
+      // Other share failures fall through to mobile preview or desktop download
+    }
+  }
+
+  const mobile = deps.isMobile ? deps.isMobile() : isMobileOrTouchDevice();
+  if (mobile) {
+    const previewUrl = await blobToDataUrl(blob);
+    const openWin = deps.openWindow ?? (typeof window !== "undefined" ? window.open.bind(window) : undefined);
+    try {
+      openWin?.(previewUrl, "_blank", "noopener");
+    } catch {
+      /* popup blockers are fine — inline preview modal still lets the user long-press */
+    }
+    return { status: "fallback-preview", previewUrl, fileName };
+  }
+
+  const dl = deps.triggerDesktopDownload ?? defaultDesktopDownload;
+  dl(blob, fileName);
+  return { status: "downloaded" };
+}

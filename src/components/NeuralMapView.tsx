@@ -34,8 +34,15 @@ import {
 } from "../lib/neural-user";
 import {
   ExtendedCorpusManager,
+  applyCenterZoom,
   applyWheelZoom,
   buildNeuralGraph,
+  clampPanToViewport,
+  createDefaultCamera,
+  createPointerGestureState,
+  handleGesturePointerDown,
+  handleGesturePointerMove,
+  handleGesturePointerUp,
   hitTestProjected,
   isDoubleTapHit,
   matchesFilter,
@@ -65,6 +72,15 @@ interface Props {
 function prefersReducedMotion(): boolean {
   try {
     return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  } catch {
+    return false;
+  }
+}
+
+function isTauriLinux(): boolean {
+  try {
+    const hasTauri = typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+    return hasTauri && /Linux/i.test(navigator.userAgent);
   } catch {
     return false;
   }
@@ -266,16 +282,10 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const projectedRef = useRef<ProjectedNode[]>([]);
   const spritesRef = useRef<Record<string, HTMLCanvasElement> | null>(null);
+  const lowCompositing = useMemo(() => isTauriLinux(), []);
+  const viewportSizeRef = useRef<{ width: number; height: number }>({ width: 800, height: 600 });
   const lastTapRef = useRef<TapRecord | null>(null);
-  const dragRef = useRef<{
-    active: boolean;
-    moved: boolean;
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    pinchDist: number | null;
-  }>({ active: false, moved: false, startX: 0, startY: 0, lastX: 0, lastY: 0, pinchDist: null });
+  const gestureRef = useRef(createPointerGestureState());
 
   const markIntroComplete = useCallback(() => {
     try { sessionStorage.setItem(MAP_SEEN_SESSION_KEY, "1"); } catch { /* ignore */ }
@@ -478,14 +488,28 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     return () => window.clearTimeout(timer);
   }, [selectedId, graph, lang]);
 
-  // Sync native fullscreenchange
+  // Sync native fullscreenchange and orientationchange (re-center/clamp pan)
   useEffect(() => {
+    const reclamp = () => {
+      const el = canvasRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        viewportSizeRef.current = { width: rect.width, height: rect.height };
+        setCamera((c) => clampPanToViewport(c, rect.width, rect.height));
+      }
+    };
     const onFsChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active || cssFullscreen);
+      window.requestAnimationFrame(reclamp);
     };
     document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
+    window.addEventListener("orientationchange", reclamp);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      window.removeEventListener("orientationchange", reclamp);
+    };
   }, [cssFullscreen]);
 
   const toggleFullscreen = useCallback(() => {
@@ -528,7 +552,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     return () => io.disconnect();
   }, [introDone, listView]);
 
-  // Non-passive native wheel listener so desktop wheel ONLY zooms (never scrolls page/horizontally)
+  // Non-passive wheel + touch/gesture listeners so wheel/pinch ONLY zoom canvas (never scroll/zoom page)
   useEffect(() => {
     if (!introDone || listView) return;
     const canvas = canvasRef.current;
@@ -537,13 +561,25 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
       e.preventDefault();
       e.stopPropagation();
       const rect = canvas.getBoundingClientRect();
+      viewportSizeRef.current = { width: rect.width, height: rect.height };
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       setCamera((prev) => applyWheelZoom(prev, e.deltaY, cx, cy, rect.width, rect.height));
       setShowHint(false);
     };
+    const preventTouch = (e: Event) => {
+      e.preventDefault();
+    };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", handleWheel);
+    canvas.addEventListener("touchmove", preventTouch, { passive: false });
+    canvas.addEventListener("gesturestart", preventTouch, { passive: false });
+    canvas.addEventListener("gesturechange", preventTouch, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", handleWheel);
+      canvas.removeEventListener("touchmove", preventTouch);
+      canvas.removeEventListener("gesturestart", preventTouch);
+      canvas.removeEventListener("gesturechange", preventTouch);
+    };
   }, [introDone, listView]);
 
   // Canvas render loop (with rhythmic per-node oscillation when enabled & visible)
@@ -554,14 +590,16 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     if (!spritesRef.current) spritesRef.current = createGlowSprites();
 
     let rafId = 0;
-    const oscActive = motionEnabled && !reduced && degradeLevel < 2 && stageVisible;
+    // Keep oscillation alive even under degradeLevel 2 (we shed node/edge/label density instead of freezing motion)
+    const oscActive = motionEnabled && !reduced && stageVisible;
 
     const drawFrame = (nowMs = performance.now()) => {
       const t0 = performance.now();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = lowCompositing ? 1 : Math.min(2, window.devicePixelRatio || 1);
       const rect = canvas.getBoundingClientRect();
       const w = Math.max(300, Math.floor(rect.width));
       const h = Math.max(300, Math.floor(rect.height));
+      viewportSizeRef.current = { width: w, height: h };
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
@@ -571,14 +609,14 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
 
       ctx.save();
       ctx.scale(dpr, dpr);
-      if (backdropEnabled) {
+      if (backdropEnabled && !lowCompositing) {
         ctx.clearRect(0, 0, w, h);
       } else {
         ctx.fillStyle = "#0a0a0c";
         ctx.fillRect(0, 0, w, h);
       }
 
-      const effectiveCam: NeuralCamera = degradeLevel >= 2 ? { ...camera, mode: "2d" } : camera;
+      const effectiveCam = clampPanToViewport(camera, w, h);
       const frame = projectAndCullFrame(graph, effectiveCam, { width: w, height: h }, {
         filter,
         scienceFilter,
@@ -587,6 +625,9 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         focusMode,
         timeMs: nowMs,
         oscillationEnabled: oscActive,
+        maxNodes: degradeLevel === 2 ? 150 : degradeLevel === 1 ? 220 : 300,
+        maxEdges: degradeLevel === 2 ? 160 : degradeLevel === 1 ? 260 : 400,
+        maxLabels: degradeLevel === 2 ? 18 : degradeLevel === 1 ? 28 : 40,
       });
       projectedRef.current = frame.projected;
 
@@ -739,7 +780,14 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     };
 
     drawFrame(performance.now());
-    const ro = new ResizeObserver(() => drawFrame(performance.now()));
+    const ro = new ResizeObserver(() => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        viewportSizeRef.current = { width: rect.width, height: rect.height };
+        setCamera((c) => clampPanToViewport(c, rect.width, rect.height));
+      }
+      drawFrame(performance.now());
+    });
     ro.observe(canvas);
 
     const loop = (ts: number) => {
@@ -758,7 +806,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
       cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [introDone, listView, graph, camera, filter, scienceFilter, query, selectedId, focusMode, lang, degradeLevel, motionEnabled, reduced, stageVisible, backdropEnabled, isFullscreen]);
+  }, [introDone, listView, graph, camera, filter, scienceFilter, query, selectedId, focusMode, lang, degradeLevel, motionEnabled, reduced, stageVisible, backdropEnabled, lowCompositing, isFullscreen]);
 
   const selectedNode: NeuralNode | null = selectedId ? (graph.nodeMap.get(selectedId) ?? null) : null;
   const selectedNeighbors = useMemo(() => {
@@ -872,41 +920,36 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     }
   }, [includeBookmarks, shareModalOpen, userState, pinnedIds]);
 
-  // Canvas pointer/touch handlers
+  // Canvas pointer/touch handlers (multi-pointer pinch + single-pointer drag/rotate)
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = {
-      active: true,
-      moved: false,
-      startX: e.clientX,
-      startY: e.clientY,
-      lastX: e.clientX,
-      lastY: e.clientY,
-      pinchDist: null,
-    };
+    e.preventDefault();
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    handleGesturePointerDown(gestureRef.current, e.pointerId, e.clientX, e.clientY);
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragRef.current.active) return;
-    const dx = e.clientX - dragRef.current.lastX;
-    const dy = e.clientY - dragRef.current.lastY;
-    if (Math.hypot(e.clientX - dragRef.current.startX, e.clientY - dragRef.current.startY) > 6) {
-      dragRef.current.moved = true;
-      setShowHint(false);
-    }
-    dragRef.current.lastX = e.clientX;
-    dragRef.current.lastY = e.clientY;
-    if (!dragRef.current.moved) return;
-
-    setCamera((prev) =>
-      prev.mode === "2d" || e.shiftKey
-        ? { ...prev, panX: prev.panX + dx, panY: prev.panY + dy }
-        : {
-            ...prev,
-            yaw: prev.yaw + dx * 0.007,
-            pitch: Math.max(-1.2, Math.min(1.2, prev.pitch + dy * 0.007)),
-          },
-    );
+    if (!gestureRef.current.pointers.has(e.pointerId)) return;
+    e.preventDefault();
+    const rect = canvasRef.current?.getBoundingClientRect() ?? {
+      left: 0,
+      top: 0,
+      width: viewportSizeRef.current.width,
+      height: viewportSizeRef.current.height,
+    };
+    viewportSizeRef.current = { width: rect.width, height: rect.height };
+    setCamera((prev) => {
+      const res = handleGesturePointerMove(
+        gestureRef.current,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        prev,
+        rect,
+        e.shiftKey,
+      );
+      if (res.moved) setShowHint(false);
+      return res.camera;
+    });
   };
 
   const openNodeInApp = useCallback((node: NeuralNode) => {
@@ -918,9 +961,9 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   }, []);
 
   const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragRef.current.active) return;
-    const wasTap = !dragRef.current.moved;
-    dragRef.current.active = false;
+    e.preventDefault();
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    const { wasTap } = handleGesturePointerUp(gestureRef.current, e.pointerId);
     if (wasTap && canvasRef.current) {
       const rect = canvasRef.current.getBoundingClientRect();
       const hit = hitTestProjected(projectedRef.current, e.clientX - rect.left, e.clientY - rect.top, 30);
@@ -958,9 +1001,9 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
       }
       return;
     }
-    if (e.key === "+" || e.key === "=") setCamera((c) => ({ ...c, zoom: Math.min(3.2, c.zoom * 1.15) }));
-    if (e.key === "-") setCamera((c) => ({ ...c, zoom: Math.max(0.45, c.zoom * 0.85) }));
-    if (e.key === "0") setCamera((c) => ({ ...c, yaw: 0.35, pitch: -0.18, zoom: 0.9, panX: 0, panY: 0 }));
+    if (e.key === "+" || e.key === "=") setCamera((c) => applyCenterZoom(c, 1.15, viewportSizeRef.current.width, viewportSizeRef.current.height));
+    if (e.key === "-") setCamera((c) => applyCenterZoom(c, 0.85, viewportSizeRef.current.width, viewportSizeRef.current.height));
+    if (e.key === "0") setCamera(createDefaultCamera(reduced));
   };
 
   const tonightWonder = useMemo(() => tonightThreePicks(entries, bookmarks, readIds)[0], [entries, bookmarks, readIds]);
@@ -1136,18 +1179,18 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
             type="button"
             className="chip neural-target-btn"
             aria-label={t(lang, "neuralMapZoomIn")}
-            onClick={() => setCamera((c) => ({ ...c, zoom: Math.min(3.2, c.zoom * 1.2) }))}
+            onClick={() => setCamera((c) => applyCenterZoom(c, 1.2, viewportSizeRef.current.width, viewportSizeRef.current.height))}
           >+</button>
           <button
             type="button"
             className="chip neural-target-btn"
             aria-label={t(lang, "neuralMapZoomOut")}
-            onClick={() => setCamera((c) => ({ ...c, zoom: Math.max(0.45, c.zoom * 0.82) }))}
+            onClick={() => setCamera((c) => applyCenterZoom(c, 0.82, viewportSizeRef.current.width, viewportSizeRef.current.height))}
           >−</button>
           <button
             type="button"
             className="chip neural-target-btn"
-            onClick={() => setCamera((c) => ({ ...c, yaw: 0.35, pitch: -0.18, zoom: 0.9, panX: 0, panY: 0 }))}
+            onClick={() => setCamera(createDefaultCamera(reduced))}
           >
             {t(lang, "neuralMapResetView")}
           </button>
@@ -1266,7 +1309,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         </div>
       ) : (
         <div ref={stageRef} className={`neural-stage${cssFullscreen ? " is-css-fullscreen" : ""}`}>
-          {backdropEnabled && <div className="neural-nebula" aria-hidden="true" />}
+          {backdropEnabled && !lowCompositing && <div className="neural-nebula" aria-hidden="true" />}
           <button
             type="button"
             className="chip neural-target-btn neural-fs-btn"

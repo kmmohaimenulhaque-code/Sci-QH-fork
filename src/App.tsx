@@ -28,6 +28,7 @@ import { SearchView } from "./components/SearchView";
 import { HalaqahView } from "./components/HalaqahView";
 import { KeepsakeView } from "./components/KeepsakeView";
 import { AppSplash, shouldShowAppSplash } from "./components/AppSplash";
+import { NeuralErrorBoundary } from "./components/NeuralErrorBoundary";
 
 function NeuralNetworkMark({ size = 18 }: { size?: number }) {
   return (
@@ -630,7 +631,9 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
     case "map":
       return (
         <Suspense fallback={<div className="panel">{t(lang, "loading")}</div>}>
-          <NeuralMapView entries={entries} lang={lang} focusParam={route.focus} readIds={readIds} bookmarks={settings.bookmarks} />
+          <NeuralErrorBoundary lang={lang}>
+            <NeuralMapView entries={entries} lang={lang} focusParam={route.focus} readIds={readIds} bookmarks={settings.bookmarks} />
+          </NeuralErrorBoundary>
         </Suspense>
       );
 

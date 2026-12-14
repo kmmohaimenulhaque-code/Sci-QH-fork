@@ -143,7 +143,7 @@ export function DailyHero({ entries, bookmarks, readIds, lang, onMarkRead }: {
             <ShareImageButton
               className="btn-outline-gold"
               label={t(lang, "shareImage")}
-              downloadLabel={t(lang, "downloadImage")}
+              downloadLabel={t(lang, "downloadImage")} lang={lang}
               title={pioneerName(bonus, pioneerLoc)}
               reference={`${bonus.dates} · ${bonus.region}`}
               arabic={bonus.arabicName}
@@ -201,7 +201,7 @@ ${bonus.primarySource}`}
             <ShareImageButton
               className="btn-outline-gold"
               label={t(lang, "shareImage")}
-              downloadLabel={t(lang, "downloadImage")}
+              downloadLabel={t(lang, "downloadImage")} lang={lang}
               title={title}
               reference={entryReference(pick, lang)}
               arabic={pick.type === "hadith" ? pick.hadith?.arabic : undefined}

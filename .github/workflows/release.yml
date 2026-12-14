@@ -308,31 +308,75 @@ jobs:
               print("build.gradle.kts already reads keystore.properties")
           PY
 
-      - name: Build signed release APK
-        if: env.HAS_ANDROID_KEYSTORE == 'true'
-        run: npm run tauri android build -- --apk
-
-      - name: Build unsigned (debug-signed) APK
+      - name: Configure ephemeral debug keystore for stripped release APK when secret is absent
         if: env.HAS_ANDROID_KEYSTORE != 'true'
         shell: bash
         run: |
-          echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set — building a debug-signed APK labelled UNSIGNED. See docs/SIGNING.md."
-          npm run tauri android build -- --apk --debug
+          echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set — using ephemeral debug keystore on stripped release profile labelled UNSIGNED. See docs/SIGNING.md."
+          keytool -genkeypair -v -keystore src-tauri/gen/android/release.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=release.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          EOF
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          s = p.read_text()
+          if "keystore.properties" not in s:
+              s = s.replace(
+                  "android {",
+                  """import java.io.FileInputStream
+          import java.util.Properties
 
-      - name: Collect and upload APK to the release
+          val keystorePropertiesFile = rootProject.file("keystore.properties")
+          val keystoreProperties = Properties()
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+
+          android {
+              signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["keyPassword"] as String
+                      storeFile = file(keystoreProperties["storeFile"] as String)
+                      storePassword = keystoreProperties["storePassword"] as String
+                  }
+              }""",
+                  1,
+              )
+              s = s.replace(
+                  'getByName("release") {',
+                  'getByName("release") {
+            signingConfig = signingConfigs.getByName("release")',
+                  1,
+              )
+              p.write_text(s)
+          PY
+
+      - name: Build stripped per-ABI release APKs
+        run: npm run tauri android build -- --apk --split-per-abi
+
+      - name: Collect and upload per-ABI APKs to the release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release-assets
           find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -print
-          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          test -n "$APK"
-          if [ "$HAS_ANDROID_KEYSTORE" = "true" ]; then
-            cp "$APK" "release-assets/ayat-and-science-${{ steps.tag.outputs.tag }}-android.apk"
-          else
-            cp "$APK" "release-assets/ayat-and-science-${{ steps.tag.outputs.tag }}-android-UNSIGNED.apk"
+          SUFFIX=""
+          if [ "$HAS_ANDROID_KEYSTORE" != "true" ]; then
+            SUFFIX="-UNSIGNED"
           fi
+          COUNT=0
+          for APK in $(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk"); do
+            BASE=$(basename "$APK" .apk)
+            cp "$APK" "release-assets/ayat-and-science-${{ steps.tag.outputs.tag }}-${BASE}${SUFFIX}.apk"
+            COUNT=$((COUNT + 1))
+          done
+          test "$COUNT" -gt 0
           gh release view "${{ steps.tag.outputs.tag }}" >/dev/null 2>&1 || gh release create "${{ steps.tag.outputs.tag }}" --title "Ayat and Science ${{ steps.tag.outputs.tag }}" --notes "Ayat and Science (Sci-QH) release. See docs/SIGNING.md for signing status."
           gh release upload "${{ steps.tag.outputs.tag }}" release-assets/*.apk --clobber
 

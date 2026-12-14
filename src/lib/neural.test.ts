@@ -14,9 +14,18 @@ import {
   HARD_MAX_DRAWN_NODES,
   LOD_TIERS,
   MAX_LOADED_SHARDS,
+  MIN_ZOOM,
+  applyCenterZoom,
   applyWheelZoom,
   buildNeuralGraph,
+  clampPanToViewport,
+  createDefaultCamera,
+  createPointerGestureState,
+  handleGesturePointerDown,
+  handleGesturePointerMove,
+  handleGesturePointerUp,
   hitTestProjected,
+  projectCameraOrigin,
   isDoubleTapHit,
   mergeExtendedShardsIntoGraph,
   nodeOscillationOffset,
@@ -683,5 +692,160 @@ describe("Fix4: Durable Persistence Across Close/Reopen, Migration, Isolation & 
     expect(saveUserNeuralState({ nodes: [], edges: [] })).toBe(false);
     expect(savePinnedIds(["entry:phys-light-vision"])).toBe(false);
     expect(saveNeuralMapPrefs(loadNeuralMapPrefs(false).prefs)).toBe(false);
+  });
+});
+
+describe("Fork Bugfix1: Axis Anchoring, Pinch Zoom Sequence, Full Corpus Motion & i18n", () => {
+  it("clamps pan back to viewport centre when zooming out to MIN_ZOOM from any pan position", () => {
+    const vp = { width: 1024, height: 640 };
+    const startPositions = [
+      { panX: 280, panY: 220 },
+      { panX: -340, panY: 190 },
+      { panX: 460, panY: -260 },
+    ];
+    for (const pos of startPositions) {
+      let cam = { ...createDefaultCamera(false), zoom: 2.0, panX: pos.panX, panY: pos.panY };
+      // Zoom out repeatedly via wheel and center zoom until MIN_ZOOM
+      for (let i = 0; i < 16; i++) {
+        cam = applyWheelZoom(cam, 140, 200, 150, vp.width, vp.height);
+      }
+      cam = applyCenterZoom(cam, 0.5, vp.width, vp.height);
+      expect(cam.zoom).toBe(MIN_ZOOM);
+      const origin = projectCameraOrigin(cam, vp.width, vp.height);
+      expect(Math.abs(origin.x - vp.width * 0.5)).toBeLessThanOrEqual(0.01);
+      expect(Math.abs(origin.y - vp.height * 0.5)).toBeLessThanOrEqual(0.01);
+    }
+
+    // Resize / orientation change re-clamps pan cleanly
+    const wideCam = { ...createDefaultCamera(false), zoom: 0.9, panX: 380, panY: 240 };
+    const clampedMobile = clampPanToViewport(wideCam, 360, 520);
+    expect(Math.abs(clampedMobile.panX)).toBeLessThanOrEqual(360 * 0.45 * 0.72 + 0.01);
+    expect(Math.abs(clampedMobile.panY)).toBeLessThanOrEqual(520 * 0.45 * 0.72 + 0.01);
+  });
+
+  it("applies exact pinch distance sequence 100 -> 150 -> 120 (factors 1.5 then 0.8, cumulative 1.2) with stable midpoint and clean release/re-pinch", () => {
+    const rect = { left: 0, top: 0, width: 800, height: 600 };
+    const state = createPointerGestureState();
+    let cam = { ...createDefaultCamera(false), zoom: 1.0, panX: 0, panY: 0 };
+
+    // Midpoint at (500, 360) — off-center so anchor stability is actually tested
+    const midX = 500;
+    const midY = 360;
+    const worldBeforeX = (midX - rect.width * 0.5 - cam.panX) / cam.zoom;
+    const worldBeforeY = (midY - rect.height * 0.5 - cam.panY) / cam.zoom;
+
+    // Two fingers down at distance 100
+    handleGesturePointerDown(state, 1, midX - 50, midY);
+    handleGesturePointerDown(state, 2, midX + 50, midY);
+    expect(state.pinchDist).toBeCloseTo(100, 5);
+
+    // Move both pointers symmetrically to distance 150 (factor 1.5, midpoint fixed at midX, midY)
+    state.pointers.set(1, { x: midX - 75, y: midY });
+    let res = handleGesturePointerMove(state, 2, midX + 75, midY, cam, rect, false);
+    cam = res.camera;
+    expect(res.pinched).toBe(true);
+    expect(cam.zoom).toBeCloseTo(1.5, 5);
+    expect(state.pinchDist).toBeCloseTo(150, 5);
+
+    // Move both pointers symmetrically to distance 120 (factor 120/150 = 0.8, cumulative 1.2)
+    state.pointers.set(1, { x: midX - 60, y: midY });
+    res = handleGesturePointerMove(state, 2, midX + 60, midY, cam, rect, false);
+    cam = res.camera;
+    expect(cam.zoom).toBeCloseTo(1.2, 5);
+    expect(state.pinchDist).toBeCloseTo(120, 5);
+
+    // Midpoint world anchor remained stationary
+    const worldAfterX = (midX - rect.width * 0.5 - cam.panX) / cam.zoom;
+    const worldAfterY = (midY - rect.height * 0.5 - cam.panY) / cam.zoom;
+    expect(worldAfterX).toBeCloseTo(worldBeforeX, 4);
+    expect(worldAfterY).toBeCloseTo(worldBeforeY, 4);
+
+    // Release one finger -> pinchDist resets to null, no jump
+    const camBeforeRelease = { ...cam };
+    handleGesturePointerUp(state, 2);
+    expect(state.pinchDist).toBeNull();
+    expect(cam).toEqual(camBeforeRelease);
+
+    // Single-pointer move must NOT overwrite pinchDist
+    res = handleGesturePointerMove(state, 1, midX - 40, midY + 10, cam, rect, false);
+    cam = res.camera;
+    expect(state.pinchDist).toBeNull();
+
+    // Release remaining finger, then start a fresh pinch at distance 200 -> 220 (factor 1.1, NOT 220/120)
+    handleGesturePointerUp(state, 1);
+    const zoomBeforeRepinch = cam.zoom;
+    handleGesturePointerDown(state, 3, 300, 300);
+    handleGesturePointerDown(state, 4, 500, 300);
+    expect(state.pinchDist).toBeCloseTo(200, 5);
+    res = handleGesturePointerMove(state, 4, 520, 300, cam, rect, false);
+    cam = res.camera;
+    expect(cam.zoom).toBeCloseTo(zoomBeforeRepinch * 1.1, 5);
+  });
+
+  it("keeps extended full-corpus nodes oscillating and hit-testable even under density degrade caps", () => {
+    const physicsPath = path.join(process.cwd(), "public/data/neural-shard-physics.json");
+    const shard = JSON.parse(fs.readFileSync(physicsPath, "utf8"));
+    const base = buildNeuralGraph({
+      entries,
+      lang: "en",
+      locale: null,
+      pioneerLocale: null,
+      keepsakeIds: new Set(),
+      pinnedIds: new Set(),
+      userState: { nodes: [], edges: [] },
+    });
+    const merged = mergeExtendedShardsIntoGraph(base, [shard]);
+    const cam = { ...createDefaultCamera(false), zoom: 1.15 };
+
+    // Simulate degradeLevel 2 caps (maxNodes=150) with oscillationEnabled=true
+    const f0 = projectAndCullFrame(merged, cam, { width: 900, height: 620 }, {
+      filter: "all",
+      scienceFilter: "physics",
+      query: "",
+      selectedId: null,
+      focusMode: false,
+      timeMs: 0,
+      oscillationEnabled: true,
+      maxNodes: 150,
+      maxEdges: 160,
+      maxLabels: 18,
+    });
+    const f1 = projectAndCullFrame(merged, cam, { width: 900, height: 620 }, {
+      filter: "all",
+      scienceFilter: "physics",
+      query: "",
+      selectedId: null,
+      focusMode: false,
+      timeMs: 900,
+      oscillationEnabled: true,
+      maxNodes: 150,
+      maxEdges: 160,
+      maxLabels: 18,
+    });
+
+    const ext0 = f0.projected.find((p) => p.node.id.startsWith("entry:corpus-"));
+    expect(ext0).toBeTruthy();
+    const ext1 = f1.projected.find((p) => p.node.id === ext0!.node.id);
+    expect(ext1).toBeTruthy();
+    expect(Math.hypot(ext1!.sx - ext0!.sx, ext1!.sy - ext0!.sy)).toBeGreaterThan(0.1);
+
+    const hit = hitTestProjected(f1.projected, ext1!.sx, ext1!.sy, 24);
+    expect(hit?.node.id).toBe(ext1!.node.id);
+  });
+
+  it("carries all new Fork Bugfix1 UI keys across all 14 languages", () => {
+    const keys: MsgKey[] = [
+      "imageSaveLongPressHint",
+      "imageSaveError",
+      "imageSaveClose",
+      "neuralMapErrorTitle",
+      "neuralMapErrorBody",
+      "neuralMapResetView",
+    ];
+    for (const l of LANGUAGES) {
+      for (const k of keys) {
+        expect(t(l.code, k).trim().length).toBeGreaterThan(0);
+      }
+    }
   });
 });
