@@ -79,7 +79,7 @@ beforeEach(() => {
 
 describe("v0.8.0 Feature Flags, Safe Mode & 14-Language i18n", () => {
   it("supports all 4 a/b flag combinations and session-scoped 2-crash Safe Mode", () => {
-    expect(APP_VERSION).toBe("0.8.1");
+    expect(APP_VERSION).toBe("0.8.2");
     expect(readFeatureFlags("?flags=a=1,b=0")).toMatchObject({ caseBoard: true, hadithEverywhere: false });
     expect(readFeatureFlags("?flags=a=0,b=1")).toMatchObject({ caseBoard: false, hadithEverywhere: true });
     expect(readFeatureFlags("?flags=a=0,b=0")).toMatchObject({ caseBoard: false, hadithEverywhere: false });
@@ -332,7 +332,7 @@ describe("v0.8.0 Hadith Everywhere, Search, 40K Atlas, Persistence & Updater", (
   });
 });
 
-describe("v0.8.1 verified defects fix guards", () => {
+describe("v0.8.2 verified defects fix guards", () => {
   it("NeuralMapView.tsx is wired to 40K atlas, GPU Full Render + watchdog, My Connections, Board-to-Map, Add-to-Case-Board & persistence", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -453,7 +453,7 @@ describe("v0.8.1 verified defects fix guards", () => {
       },
       updater: {
         lastCheckedAt: "2026-12-15T07:00:00Z",
-        latestKnownVersion: "0.8.1",
+        latestKnownVersion: "0.8.2",
         autoCheckOptIn: true,
       },
     });
@@ -463,7 +463,91 @@ describe("v0.8.1 verified defects fix guards", () => {
     expect(loaded.map.myConnectionsOverlay).toBe(true);
     expect(loaded.map.selectedBoardForMap).toBe("tpl-tafsir");
     expect(loaded.books.bookId).toBe("muslim");
-    expect(loaded.updater.latestKnownVersion).toBe("0.8.1");
+    expect(loaded.updater.latestKnownVersion).toBe("0.8.2");
     expect(loaded.updater.autoCheckOptIn).toBe(true);
+  });
+});
+
+describe("v0.8.2 workflow failure guards (search.worker + Android Gradle Kotlin signing)", () => {
+  it("verifies src/workers/search.worker.ts and every relative import/worker URL in src/ resolves on disk", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const root = process.cwd();
+    const workerPath = path.resolve(root, "src/workers/search.worker.ts");
+    expect(fs.existsSync(workerPath)).toBe(true);
+
+    const walk = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...walk(full));
+        else if (/\.(ts|tsx)$/.test(ent.name)) out.push(full);
+      }
+      return out;
+    };
+
+    const srcFiles = walk(path.resolve(root, "src"));
+    const urlRx = /new\s+URL\(\s*["'](\.[^"']+)["']\s*,\s*import\.meta\.url\s*\)/g;
+    for (const file of srcFiles) {
+      const text = fs.readFileSync(file, "utf8");
+      for (const m of text.matchAll(urlRx)) {
+        const resolved = path.resolve(path.dirname(file), m[1]);
+        expect(fs.existsSync(resolved), `Missing worker/asset ${m[1]} referenced by ${file}`).toBe(true);
+      }
+    }
+  });
+
+  it("Android Gradle Kotlin signing script places FileInputStream/Properties imports at top, guards optional keystore, and retains API 35 + 16KB", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const os = await import("node:os");
+    const { execFileSync } = await import("node:child_process");
+
+    const fixture = `plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("rust")
+}
+
+val tauriProperties = Properties().apply { }
+
+android {
+    compileSdk = 34
+    defaultConfig {
+        targetSdk = 34
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+        }
+    }
+}
+`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sciqh-gradle-"));
+    const gradleFile = path.join(tmpDir, "build.gradle.kts");
+    fs.writeFileSync(gradleFile, fixture, "utf8");
+
+    const scriptPath = path.resolve(process.cwd(), "scripts/configure-android-signing.py");
+    execFileSync("python3", [scriptPath, gradleFile], { stdio: "pipe" });
+    // Run a second time to verify idempotency
+    execFileSync("python3", [scriptPath, gradleFile], { stdio: "pipe" });
+
+    const patched = fs.readFileSync(gradleFile, "utf8");
+    const lines = patched.split("\n");
+    expect(lines[0]).toBe("import java.io.FileInputStream");
+    expect(lines[1]).toBe("import java.util.Properties");
+    expect(patched.match(/import java\.io\.FileInputStream/g)?.length).toBe(1);
+    expect(patched.match(/import java\.util\.Properties/g)?.length).toBe(1);
+    expect(patched).toContain("if (keystorePropertiesFile.exists())");
+    expect(patched).toContain('signingConfigs.findByName("release")');
+    expect(patched).toContain("compileSdk = 35");
+    expect(patched).toContain("targetSdk = 35");
+    expect(patched).toContain("useLegacyPackaging = false");
+    expect(patched).toContain('System.getenv("ANDROID_KEYSTORE_PATH")');
+
+    const releaseYml = fs.readFileSync(path.resolve(process.cwd(), ".github/workflows/release.yml"), "utf8");
+    expect(releaseYml).toContain("python3 scripts/configure-android-signing.py");
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

@@ -268,45 +268,7 @@ jobs:
           keyAlias=$ANDROID_KEY_ALIAS
           keyPassword=$ANDROID_KEY_PASSWORD
           EOF
-          # Wire the signing config into the generated Gradle project if the
-          # template does not already read keystore.properties.
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
-          s = p.read_text()
-          if "keystore.properties" not in s:
-              s = s.replace(
-                  "android {",
-                  """import java.io.FileInputStream
-          import java.util.Properties
-
-          val keystorePropertiesFile = rootProject.file("keystore.properties")
-          val keystoreProperties = Properties()
-          if (keystorePropertiesFile.exists()) {
-              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
-          }
-
-          android {
-              signingConfigs {
-                  create("release") {
-                      keyAlias = keystoreProperties["keyAlias"] as String
-                      keyPassword = keystoreProperties["keyPassword"] as String
-                      storeFile = file(keystoreProperties["storeFile"] as String)
-                      storePassword = keystoreProperties["storePassword"] as String
-                  }
-              }""",
-                  1,
-              )
-              s = s.replace(
-                  'getByName("release") {',
-                  'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
-                  1,
-              )
-              p.write_text(s)
-              print("patched build.gradle.kts with release signing config")
-          else:
-              print("build.gradle.kts already reads keystore.properties")
-          PY
+          python3 scripts/configure-android-signing.py src-tauri/gen/android/app/build.gradle.kts
 
       - name: Configure ephemeral debug keystore for stripped release APK when secret is absent
         if: env.HAS_ANDROID_KEYSTORE != 'true'
@@ -320,40 +282,7 @@ jobs:
           keyAlias=androiddebugkey
           keyPassword=android
           EOF
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
-          s = p.read_text()
-          if "keystore.properties" not in s:
-              s = s.replace(
-                  "android {",
-                  """import java.io.FileInputStream
-          import java.util.Properties
-
-          val keystorePropertiesFile = rootProject.file("keystore.properties")
-          val keystoreProperties = Properties()
-          if (keystorePropertiesFile.exists()) {
-              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
-          }
-
-          android {
-              signingConfigs {
-                  create("release") {
-                      keyAlias = keystoreProperties["keyAlias"] as String
-                      keyPassword = keystoreProperties["keyPassword"] as String
-                      storeFile = file(keystoreProperties["storeFile"] as String)
-                      storePassword = keystoreProperties["storePassword"] as String
-                  }
-              }""",
-                  1,
-              )
-              s = s.replace(
-                  'getByName("release") {',
-                  'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
-                  1,
-              )
-              p.write_text(s)
-          PY
+          python3 scripts/configure-android-signing.py src-tauri/gen/android/app/build.gradle.kts
 
       - name: Build stripped per-ABI release APKs
         run: npm run tauri android build -- --apk --split-per-abi

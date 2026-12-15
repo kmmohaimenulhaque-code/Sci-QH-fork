@@ -1,10 +1,10 @@
-/* Ayat & Science (Sci-QH) service worker v0.8.1:
+/* Ayat & Science (Sci-QH) service worker v0.8.2:
    - Manifests: network-first with 2.5s timeout race so subway/lie-fi never hangs.
    - Versioned packs & shards: cache-first for instant offline performance.
    - Rejects HTML-instead-of-JSON (looksLikeHtml) before cache.put().
    - Quran text is never cached here — it lives in IndexedDB via Content Sync. */
-const SHELL_CACHE = "sci-qh-shell-v2-0.8.1";
-const RUNTIME_CACHE = "sci-qh-runtime-v2-0.8.1";
+const SHELL_CACHE = "sci-qh-shell-v2-0.8.2";
+const RUNTIME_CACHE = "sci-qh-runtime-v2-0.8.2";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 function looksLikeHtmlStart(text) {

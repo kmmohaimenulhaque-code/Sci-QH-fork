@@ -180,8 +180,8 @@ describe("v0.8.0 live Not-found defence-in-depth", () => {
 
   it("verifies sw.js cache bump, vercel.json rewrite exclusions, and App.tsx entry/share lazy resolution", () => {
     const sw = readFileSync(resolve(ROOT, "public/sw.js"), "utf8");
-    expect(sw).toContain("sci-qh-shell-v2-0.8.1");
-    expect(sw).toContain("sci-qh-runtime-v2-0.8.1");
+    expect(sw).toContain("sci-qh-shell-v2-0.8.2");
+    expect(sw).toContain("sci-qh-runtime-v2-0.8.2");
     expect(sw).toContain('url.pathname.startsWith("/packs/")');
 
     const vercel = readFileSync(resolve(ROOT, "vercel.json"), "utf8");
