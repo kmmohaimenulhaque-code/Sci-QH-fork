@@ -79,7 +79,7 @@ beforeEach(() => {
 
 describe("v0.8.0 Feature Flags, Safe Mode & 14-Language i18n", () => {
   it("supports all 4 a/b flag combinations and session-scoped 2-crash Safe Mode", () => {
-    expect(APP_VERSION).toBe("0.8.3");
+    expect(APP_VERSION).toBe("0.8.4");
     expect(readFeatureFlags("?flags=a=1,b=0")).toMatchObject({ caseBoard: true, hadithEverywhere: false });
     expect(readFeatureFlags("?flags=a=0,b=1")).toMatchObject({ caseBoard: false, hadithEverywhere: true });
     expect(readFeatureFlags("?flags=a=0,b=0")).toMatchObject({ caseBoard: false, hadithEverywhere: false });
@@ -163,7 +163,7 @@ describe("v0.8.0 Case Board Core, Performance Benchmark & Security", () => {
 
   it("supports 50-delta undo/redo, wire contrast halos, dedupe, reverse index, and AI ruling blocklist", () => {
     const board = STARTER_TEMPLATES[0].build();
-    let stack = { past: [] as string[], future: [] as string[] };
+    let stack: { past: Array<string | { boardJson: string; label: string }>; future: Array<string | { boardJson: string; label: string }> } = { past: [], future: [] };
     stack = pushBoardUndoSnapshot(stack, board);
     const updated = addPinsWithDedupe(board, [
       { kind: "hadith", title: "Bukhari 1", body: "Actions by intentions", sourceRef: { kind: "hadith", canonicalKey: "hadith:bukhari:1" } },
@@ -587,7 +587,7 @@ describe("v0.8.3 bug-fix regressions (drag/resize/wires, 40K, GPU cores=2, setti
     expect(cb).toContain('kind: "wire-port"');
     expect(cb).toContain('kind: "midpoint"');
     expect(cb).toContain("cb-pin__img");
-    expect(cb).toContain("pushBoardUndoSnapshot(prev, d.snapshot)");
+    expect(cb).toContain("pushBoardUndoSnapshot(prev, d.snapshot, label)");
   });
 
   it("40K root atlas has connected edges and expandReal40kBranch expands > 57 and <= 550 with real entries", async () => {

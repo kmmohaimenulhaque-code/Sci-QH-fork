@@ -4,7 +4,11 @@ import { tV08 } from "../lib/i18n-v08";
 import {
   addPinsWithDedupe,
   buildBoardSpatialGrid,
-  computePinPerimeterAnchor,
+  computeParallelWireOffsets,
+  computePinPortAnchor,
+  deletePinAtomic,
+  deleteWireAtomic,
+  duplicatePin,
   exportCaseMarkdown,
   exportCaseZip,
   exportToObsidianCanvas,
@@ -14,8 +18,11 @@ import {
   LOD_COLLAPSE_ZOOM,
   needsWireHalo,
   normalizeHex,
+  peekRedoLabel,
+  peekUndoLabel,
   pushBoardUndoSnapshot,
   redoBoard,
+  resolvePinLinks,
   safeMergeCaseBoards,
   sanitizePinExternalUrl,
   saveCaseBoards,
@@ -28,14 +35,17 @@ import {
   ZOOM_MIN,
   type BoardDeltaStack,
   type CaseBoard,
+  type CaseFrame,
   type CasePin,
   type CaseString,
+  type PortSide,
   type WireProvenance,
 } from "../lib/case-board";
 import { STARTER_TEMPLATES } from "../lib/case-templates";
 import { boardToAtlasGraph, MAX_ACTIVE_ATLAS_NODES, probeGpuFullRenderCapability } from "../lib/neural-40k";
 import { loadPersistedSettings, updatePersistedSettings } from "../lib/persistence";
 import { navigate } from "../lib/router";
+import { ActionToast } from "./BoardPickerPopover";
 
 interface Props {
   lang: LangCode;
@@ -43,6 +53,8 @@ interface Props {
   initialView?: "board" | "map" | "list";
   focusPinId?: string;
 }
+
+type CreateKind = "note" | "frame" | "link" | "media";
 
 export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const settings = useMemo(() => loadPersistedSettings(), []);
@@ -56,36 +68,54 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [wireColorFilter, setWireColorFilter] = useState<string | null>(null);
   const [showMinimap, setShowMinimap] = useState(false);
+  const [gridSnap, setGridSnap] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  const [boardSwitcherOpen, setBoardSwitcherOpen] = useState(false);
+  const [newBoardName, setNewBoardName] = useState("");
   const [includeGroundedInMap, setIncludeGroundedInMap] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>("");
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Quick Pin / Evidence state
+  // Bottom-right FAB Sheet state
+  const [fabOpen, setFabOpen] = useState(false);
+  const [fabTab, setFabTab] = useState<"create" | "settings">("create");
+  const [createKind, setCreateKind] = useState<CreateKind>("note");
+  const [spawnPos, setSpawnPos] = useState<{ x: number; y: number } | null>(null);
+
+  // Create form fields
   const [quickTitle, setQuickTitle] = useState("");
   const [quickBody, setQuickBody] = useState("");
+  const [frameTitle, setFrameTitle] = useState("");
+  const [frameColor, setFrameColor] = useState("#d4af37");
   const [linkUrl, setLinkUrl] = useState("");
   const [uploadAlt, setUploadAlt] = useState("");
 
-  // Wire builder state
-  const [wireFrom, setWireFrom] = useState("");
-  const [wireTo, setWireTo] = useState("");
+  // Pin context menu & edit modal
+  const [contextMenu, setContextMenu] = useState<{ pinId: string; x: number; y: number } | null>(null);
+  const [editingPin, setEditingPin] = useState<{ id: string; title: string; subtitle: string; body: string } | null>(null);
+  const [connectSourcePinId, setConnectSourcePinId] = useState<string | null>(null);
+
+  // Wire defaults
   const [wireHex, setWireHex] = useState(settings.lastWireStyle.color);
   const [wireAlpha, setWireAlpha] = useState(settings.lastWireStyle.alpha);
   const [wireThick, setWireThick] = useState(settings.lastWireStyle.thickness);
   const [wireCurve, setWireCurve] = useState<"curved" | "straight">(settings.lastWireStyle.curve);
   const [wireArrow, setWireArrow] = useState(settings.lastWireStyle.arrow);
   const [wireProv, setWireProv] = useState<WireProvenance>("personal");
-  const [wireLabel, setWireLabel] = useState("");
   const [aiOptIn, setAiOptIn] = useState(settings.aiSuggestionsOptIn);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
   const activeBoard = useMemo(
     () => boards.find((b) => b.id === caseId) ?? boards[0] ?? starterDefaults[0],
     [boards, caseId, starterDefaults],
   );
 
   useEffect(() => {
-    saveCaseBoards(boards);
+    const res = saveCaseBoards(boards);
+    if (!res.ok) setStatusMsg(res.error);
   }, [boards]);
 
   useEffect(() => {
@@ -94,13 +124,35 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     }
   }, [activeBoard?.id]);
 
-  const commitBoardUpdate = (updater: (cur: CaseBoard) => CaseBoard) => {
-    setUndoStack((prev) => pushBoardUndoSnapshot(prev, activeBoard));
+  // Structural edit: pushes labelled snapshot onto undo stack
+  const commitBoardUpdate = (updater: (cur: CaseBoard) => CaseBoard, label = "Edit") => {
+    setUndoStack((prev) => pushBoardUndoSnapshot(prev, activeBoard, label));
     setBoards((prev) => prev.map((b) => (b.id === activeBoard.id ? updater(b) : b)));
   };
 
+  // Camera / live drag update: does NOT pollute undo stack
+  const mutateBoardLive = (updater: (cur: CaseBoard) => CaseBoard) => {
+    setBoards((prev) => prev.map((b) => (b.id === activeBoard.id ? updater(b) : b)));
+  };
+
+  const handleUndo = () => {
+    const res = undoBoard(undoStack, activeBoard);
+    if (!res) return;
+    setUndoStack(res.stack);
+    setBoards((p) => p.map((b) => (b.id === activeBoard.id ? res.board : b)));
+    setStatusMsg(`Undid: ${res.label}`);
+  };
+
+  const handleRedo = () => {
+    const res = redoBoard(undoStack, activeBoard);
+    if (!res) return;
+    setUndoStack(res.stack);
+    setBoards((p) => p.map((b) => (b.id === activeBoard.id ? res.board : b)));
+    setStatusMsg(`Redid: ${res.label}`);
+  };
+
   const handleZoom = (delta: number) => {
-    commitBoardUpdate((b) => ({
+    mutateBoardLive((b) => ({
       ...b,
       camera: {
         ...b.camera,
@@ -110,14 +162,16 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   };
 
   const handleFitAll = () => {
-    commitBoardUpdate((b) => ({ ...b, camera: { x: 0, y: 0, zoom: 0.75 } }));
+    mutateBoardLive((b) => ({ ...b, camera: { x: 0, y: 0, zoom: 0.75 } }));
   };
 
   type DragSession =
     | { kind: "pin"; pinId: string; startClientX: number; startClientY: number; origX: number; origY: number; moved: boolean; snapshot: CaseBoard }
     | { kind: "resize"; pinId: string; startClientX: number; startClientY: number; origW: number; origH: number; moved: boolean; snapshot: CaseBoard }
-    | { kind: "pan"; startClientX: number; startClientY: number; origCamX: number; origCamY: number; moved: boolean; snapshot: CaseBoard }
-    | { kind: "wire-port"; fromPinId: string; startX: number; startY: number; curX: number; curY: number }
+    | { kind: "frame"; frameId: string; startClientX: number; startClientY: number; origX: number; origY: number; moved: boolean; snapshot: CaseBoard }
+    | { kind: "frame-resize"; frameId: string; startClientX: number; startClientY: number; origW: number; origH: number; moved: boolean; snapshot: CaseBoard }
+    | { kind: "pan"; startClientX: number; startClientY: number; origCamX: number; origCamY: number }
+    | { kind: "wire-port"; fromPinId: string; fromSide: PortSide; startX: number; startY: number; curX: number; curY: number }
     | { kind: "midpoint"; wireId: string; startClientX: number; startClientY: number; origOx: number; origOy: number; moved: boolean; snapshot: CaseBoard };
 
   const dragRef = useRef<DragSession | null>(null);
@@ -134,13 +188,13 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     };
   };
 
-  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
-
-  const mutateBoardLive = (updater: (cur: CaseBoard) => CaseBoard) => {
-    setBoards((prev) => prev.map((b) => (b.id === activeBoard.id ? updater(b) : b)));
-  };
+  const snapCoord = (v: number) => (gridSnap ? Math.round(v / 20) * 20 : Math.round(v));
 
   const onCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
     const d = dragRef.current;
     if (!d) return;
     const z = activeBoard.camera.zoom || 1;
@@ -151,7 +205,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
       mutateBoardLive((b) => ({
         ...b,
         pins: b.pins.map((pin) =>
-          pin.id === d.pinId ? { ...pin, x: Math.round(d.origX + dx), y: Math.round(d.origY + dy) } : pin,
+          pin.id === d.pinId ? { ...pin, x: snapCoord(d.origX + dx), y: snapCoord(d.origY + dy) } : pin,
         ),
       }));
     } else if (d.kind === "resize") {
@@ -166,10 +220,31 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             : pin,
         ),
       }));
+    } else if (d.kind === "frame") {
+      const dx = (e.clientX - d.startClientX) / z;
+      const dy = (e.clientY - d.startClientY) / z;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        frames: b.frames.map((f) =>
+          f.id === d.frameId ? { ...f, x: snapCoord(d.origX + dx), y: snapCoord(d.origY + dy) } : f,
+        ),
+      }));
+    } else if (d.kind === "frame-resize") {
+      const dx = (e.clientX - d.startClientX) / z;
+      const dy = (e.clientY - d.startClientY) / z;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        frames: b.frames.map((f) =>
+          f.id === d.frameId
+            ? { ...f, width: Math.max(200, Math.round(d.origW + dx)), height: Math.max(140, Math.round(d.origH + dy)) }
+            : f,
+        ),
+      }));
     } else if (d.kind === "pan") {
       const dx = e.clientX - d.startClientX;
       const dy = e.clientY - d.startClientY;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
       mutateBoardLive((b) => ({
         ...b,
         camera: { ...b.camera, x: Math.round(d.origCamX + dx), y: Math.round(d.origCamY + dy) },
@@ -194,7 +269,24 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     }
   };
 
+  const inferClosestSide = (pin: CasePin, wpt: { x: number; y: number }): PortSide => {
+    const pw = pin.width ?? 220;
+    const ph = pin.height ?? 116;
+    const dists: Array<[PortSide, number]> = [
+      ["top", Math.abs(wpt.y - pin.y)],
+      ["bottom", Math.abs(wpt.y - (pin.y + ph))],
+      ["left", Math.abs(wpt.x - pin.x)],
+      ["right", Math.abs(wpt.x - (pin.x + pw))],
+    ];
+    dists.sort((a, b) => a[1] - b[1]);
+    return dists[0][0];
+  };
+
   const onCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
     const d = dragRef.current;
     if (!d) return;
     dragRef.current = null;
@@ -206,46 +298,167 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         if (pin.id === d.fromPinId) return false;
         const pw = pin.width ?? 220;
         const ph = pin.height ?? 116;
-        return wpt.x >= pin.x - 12 && wpt.x <= pin.x + pw + 12 && wpt.y >= pin.y - 12 && wpt.y <= pin.y + ph + 12;
+        return wpt.x >= pin.x - 16 && wpt.x <= pin.x + pw + 16 && wpt.y >= pin.y - 16 && wpt.y <= pin.y + ph + 16;
       });
       if (hit) {
+        const toSide = inferClosestSide(hit, wpt);
         const safeHex = normalizeHex(wireHex) ?? "#d4af37";
-        commitBoardUpdate((b) => ({
-          ...b,
-          wires: [
-            ...b.wires,
-            {
-              id: `w-${Date.now()}`,
-              fromPinId: d.fromPinId,
-              toPinId: hit.id,
-              provenance: wireProv,
-              color: safeHex,
-              alpha: wireAlpha,
-              thickness: wireThick,
-              curve: wireCurve,
-              arrow: wireArrow,
-              label: wireLabel.trim() || undefined,
-            },
-          ],
-          updatedAt: new Date().toISOString(),
-        }));
+        commitBoardUpdate(
+          (b) => ({
+            ...b,
+            wires: [
+              ...b.wires,
+              {
+                id: `w-${Date.now()}`,
+                fromPinId: d.fromPinId,
+                toPinId: hit.id,
+                fromSide: d.fromSide,
+                toSide,
+                provenance: wireProv,
+                color: safeHex,
+                alpha: wireAlpha,
+                thickness: wireThick,
+                curve: wireCurve,
+                arrow: wireArrow,
+              },
+            ],
+            updatedAt: new Date().toISOString(),
+          }),
+          "Connect wire",
+        );
         setStatusMsg("Wire connected.");
       }
       return;
     }
-    if (d.moved) {
-      setUndoStack((prev) => pushBoardUndoSnapshot(prev, d.snapshot));
+    if ("moved" in d && d.moved) {
+      const label =
+        d.kind === "pin"
+          ? "Move pin"
+          : d.kind === "resize"
+            ? "Resize pin"
+            : d.kind === "frame"
+              ? "Move frame"
+              : d.kind === "frame-resize"
+                ? "Resize frame"
+                : "Bend wire";
+      setUndoStack((prev) => pushBoardUndoSnapshot(prev, d.snapshot, label));
     }
   };
+
+  const handleDeletePin = (pinId: string) => {
+    const victim = activeBoard.pins.find((p) => p.id === pinId);
+    if (!victim) return;
+    commitBoardUpdate((b) => deletePinAtomic(b, pinId), `Delete "${victim.title}"`);
+    if (selectedPinId === pinId) setSelectedPinId(null);
+    setContextMenu(null);
+    setToastMsg(`Deleted "${victim.title}".`);
+  };
+
+  const handleDuplicatePin = (pinId: string) => {
+    let createdId: string | null = null;
+    commitBoardUpdate((b) => {
+      const res = duplicatePin(b, pinId);
+      createdId = res.newPin?.id ?? null;
+      return res.board;
+    }, "Duplicate pin");
+    if (createdId) setSelectedPinId(createdId);
+    setContextMenu(null);
+    setStatusMsg("Pin duplicated.");
+  };
+
+  const handleToggleLockPin = (pinId: string) => {
+    commitBoardUpdate(
+      (b) => ({
+        ...b,
+        pins: b.pins.map((p) => (p.id === pinId ? { ...p, locked: !p.locked } : p)),
+        updatedAt: new Date().toISOString(),
+      }),
+      "Toggle pin lock",
+    );
+    setContextMenu(null);
+  };
+
+  const handleBringToFront = (pinId: string) => {
+    const maxZ = activeBoard.pins.reduce((m, p) => Math.max(m, p.zIndex ?? 0), 0);
+    commitBoardUpdate(
+      (b) => ({
+        ...b,
+        pins: b.pins.map((p) => (p.id === pinId ? { ...p, zIndex: Math.min(10, maxZ + 1) } : p)),
+      }),
+      "Bring to front",
+    );
+    setContextMenu(null);
+  };
+
+  const handleSendToBack = (pinId: string) => {
+    commitBoardUpdate(
+      (b) => ({
+        ...b,
+        pins: b.pins.map((p) => (p.id === pinId ? { ...p, zIndex: 0 } : p)),
+      }),
+      "Send to back",
+    );
+    setContextMenu(null);
+  };
+
+  const handleDeleteWire = (wireId: string) => {
+    commitBoardUpdate((b) => deleteWireAtomic(b, wireId), "Delete wire");
+    if (selectedWireId === wireId) setSelectedWireId(null);
+    setToastMsg("Wire deleted.");
+  };
+
+  // Global keyboard shortcuts (Escape, Delete/Backspace, Arrows)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Escape") {
+        setFabOpen(false);
+        setContextMenu(null);
+        setBoardSwitcherOpen(false);
+        setEditingPin(null);
+        setConnectSourcePinId(null);
+        setSelectedPinId(null);
+        setSelectedWireId(null);
+        return;
+      }
+      if (inInput) return;
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedPinId) {
+        e.preventDefault();
+        handleDeletePin(selectedPinId);
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedWireId) {
+        e.preventDefault();
+        handleDeleteWire(selectedWireId);
+        return;
+      }
+      if (selectedPinId && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+        const pin = activeBoard.pins.find((p) => p.id === selectedPinId);
+        if (!pin || pin.locked) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 40 : 10;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        commitBoardUpdate(
+          (b) => ({
+            ...b,
+            pins: b.pins.map((p) => (p.id === selectedPinId ? { ...p, x: p.x + dx, y: p.y + dy } : p)),
+          }),
+          "Nudge pin",
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const toggleFullscreen = async () => {
     if (!fullscreen) {
       try {
-        if (shellRef.current?.requestFullscreen) {
-          await shellRef.current.requestFullscreen();
-        }
+        if (shellRef.current?.requestFullscreen) await shellRef.current.requestFullscreen();
       } catch {
-        /* iOS Safari fallback: CSS .is-fullscreen handles simulated viewport fullscreen */
+        /* iOS Safari fallback */
       }
       setFullscreen(true);
     } else {
@@ -258,7 +471,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     }
   };
 
-  const handleQuickPin = (e: React.FormEvent) => {
+  const handleCreateNote = (e: React.FormEvent) => {
     e.preventDefault();
     if (!quickTitle.trim()) return;
     commitBoardUpdate((b) => {
@@ -266,18 +479,49 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         {
           kind: "personal-note",
           title: quickTitle.trim(),
-          body: quickBody.trim() || "Study note",
-          altText: uploadAlt.trim() || undefined,
+          body: quickBody.trim() || "Personal study note",
         },
       ]);
+      if (spawnPos && res.addedCount > 0) {
+        const lastIdx = res.board.pins.length - 1;
+        res.board = {
+          ...res.board,
+          pins: res.board.pins.map((p, idx) => (idx === lastIdx ? { ...p, x: Math.round(spawnPos.x), y: Math.round(spawnPos.y) } : p)),
+        };
+      }
       return res.board;
-    });
+    }, `Add "${quickTitle.trim()}"`);
     setQuickTitle("");
     setQuickBody("");
-    setStatusMsg("Pinned to board.");
+    setSpawnPos(null);
+    setFabOpen(false);
+    setStatusMsg("Custom card added.");
   };
 
-  const handleAddLink = () => {
+  const handleCreateFrame = (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = frameTitle.trim() || "New Group";
+    const newFrame: CaseFrame = {
+      id: `frame-${Date.now()}`,
+      title,
+      x: Math.round(spawnPos?.x ?? 80 - activeBoard.camera.x),
+      y: Math.round(spawnPos?.y ?? 80 - activeBoard.camera.y),
+      width: 360,
+      height: 240,
+      color: normalizeHex(frameColor) ?? "#d4af37",
+    };
+    commitBoardUpdate(
+      (b) => ({ ...b, frames: [...b.frames, newFrame], updatedAt: new Date().toISOString() }),
+      `Add frame "${title}"`,
+    );
+    setFrameTitle("");
+    setSpawnPos(null);
+    setFabOpen(false);
+    setStatusMsg(`Frame "${title}" created.`);
+  };
+
+  const handleAddLink = (e: React.FormEvent) => {
+    e.preventDefault();
     const check = sanitizePinExternalUrl(linkUrl);
     if (!check.ok) {
       setStatusMsg(check.reason);
@@ -287,16 +531,17 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
       const res = addPinsWithDedupe(b, [
         {
           kind: "link",
-          title: new URL(check.url).hostname,
+          title: new URL(check.url).hostname.replace(/^www\./, ""),
           subtitle: check.trusted ? "Trusted scholarly domain" : "External link (verify source)",
           body: check.url,
           externalUrl: check.url,
         },
       ]);
       return res.board;
-    });
+    }, "Add link pin");
     setLinkUrl("");
-    setStatusMsg(check.trusted ? "Trusted link pinned." : "External link pinned (no auto-preview).");
+    setFabOpen(false);
+    setStatusMsg(check.trusted ? "Trusted link pinned." : "External link pinned.");
   };
 
   const handleFileUpload = async (ev: React.ChangeEvent<HTMLInputElement>) => {
@@ -338,38 +583,30 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         },
       ]);
       return res.board;
-    });
+    }, `Upload ${file.name}`);
     setUploadAlt("");
+    setFabOpen(false);
     setStatusMsg(`${kind.toUpperCase()} pinned safely.`);
   };
 
-  const handleAddWire = () => {
-    if (!wireFrom || !wireTo || wireFrom === wireTo) return;
-    const safeHex = normalizeHex(wireHex) ?? "#d4af37";
-    updatePersistedSettings({
-      lastWireStyle: { color: safeHex, alpha: wireAlpha, thickness: wireThick, curve: wireCurve, arrow: wireArrow },
-    });
-    commitBoardUpdate((b) => ({
-      ...b,
-      wires: [
-        ...b.wires,
-        {
-          id: `w-${Date.now()}`,
-          fromPinId: wireFrom,
-          toPinId: wireTo,
-          provenance: wireProv,
-          color: safeHex,
-          alpha: wireAlpha,
-          thickness: wireThick,
-          curve: wireCurve,
-          arrow: wireArrow,
-          label: wireLabel.trim() || undefined,
-        },
-      ],
+  const handleCreateNewBoard = () => {
+    const t = newBoardName.trim();
+    if (!t) return;
+    const fresh: CaseBoard = {
+      id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: t,
+      spaceId: settings.activeSpace,
+      isTemplateFork: false,
+      camera: { x: 0, y: 0, zoom: 1 },
+      frames: [],
+      pins: [],
+      wires: [],
       updatedAt: new Date().toISOString(),
-    }));
-    setWireLabel("");
-    setStatusMsg("Wire connected.");
+    };
+    setBoards((prev) => [...prev, fresh]);
+    setNewBoardName("");
+    setBoardSwitcherOpen(false);
+    navigate(`#/case/${encodeURIComponent(fresh.id)}`);
   };
 
   const handleImportFile = async (ev: React.ChangeEvent<HTMLInputElement>) => {
@@ -382,7 +619,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         setStatusMsg(parsed.error);
         return;
       }
-      commitBoardUpdate((b) => safeMergeCaseBoards(b, parsed.board));
+      commitBoardUpdate((b) => safeMergeCaseBoards(b, parsed.board), "Import .qcase.zip");
       setStatusMsg("Safely merged .qcase.zip into active board.");
     } else if (file.name.endsWith(".canvas")) {
       const txt = await file.text();
@@ -393,14 +630,21 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     } else {
       const txt = await file.text();
       const imported = JSON.parse(txt) as CaseBoard;
-      commitBoardUpdate((b) => safeMergeCaseBoards(b, imported));
+      commitBoardUpdate((b) => safeMergeCaseBoards(b, imported), "Import .qcase.json");
       setStatusMsg("Merged .qcase.json safely.");
     }
+    setFabOpen(false);
   };
 
   const visiblePinIds = useMemo(() => {
+    const rect = canvasWrapRef.current?.getBoundingClientRect();
+    const z = activeBoard.camera.zoom || 1;
+    const vw = (rect?.width ?? 1400) / z + 1600;
+    const vh = (rect?.height ?? 900) / z + 1600;
+    const vx = -activeBoard.camera.x / z - 800;
+    const vy = -activeBoard.camera.y / z - 800;
     const grid = buildBoardSpatialGrid(activeBoard);
-    return grid.query(-activeBoard.camera.x - 1000, -activeBoard.camera.y - 1000, 3200, 2400);
+    return grid.query(vx, vy, vw, vh);
   }, [activeBoard]);
 
   const filteredPins = useMemo(() => {
@@ -415,6 +659,8 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const filteredWires = useMemo(() => {
     return activeBoard.wires.filter((w) => (!wireColorFilter ? true : w.color === wireColorFilter));
   }, [activeBoard.wires, wireColorFilter]);
+
+  const parallelOffsets = useMemo(() => computeParallelWireOffsets(filteredWires), [filteredWires]);
 
   const wireSwatches = useMemo(() => {
     const counts = new Map<string, number>();
@@ -437,21 +683,170 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const straightFastPath = shouldUseStraightWireFastPath(filteredWires.length, activeBoard.camera.zoom);
   const contrastWarning = needsWireHalo(wireHex, "#111827");
 
+  const activeWireId = selectedWireId || hoveredWireId;
+  const inactiveWires = filteredWires.filter((w) => w.id !== activeWireId);
+  const overlayWire = filteredWires.find((w) => w.id === activeWireId) ?? null;
+  const selectedPin = activeBoard.pins.find((p) => p.id === selectedPinId) ?? null;
+  const selectedWire = activeBoard.wires.find((w) => w.id === selectedWireId) ?? null;
+  const undoLabel = peekUndoLabel(undoStack);
+  const redoLabel = peekRedoLabel(undoStack);
+
+  const renderWireGroup = (w: CaseString, isOverlay: boolean) => {
+    const a = activeBoard.pins.find((p) => p.id === w.fromPinId);
+    const b = activeBoard.pins.find((p) => p.id === w.toPinId);
+    if (!a || !b) return null;
+    const { x1, y1, x2, y2 } = computePinPortAnchor(a, b, w.fromSide, w.toSide);
+    const fan = parallelOffsets.get(w.id) ?? { ox: 0, oy: -28 };
+    const ox = w.controlOffset?.x ?? fan.ox;
+    const oy = w.controlOffset?.y ?? fan.oy;
+    const cx = (x1 + x2) / 2 + ox;
+    const cy = (y1 + y2) / 2 + oy;
+    const useStraight = straightFastPath || w.curve === "straight";
+    const d = useStraight ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+    const trimmedLabel = w.label?.trim() || "";
+    const showLabelText =
+      activeBoard.camera.zoom >= LOD_COLLAPSE_ZOOM &&
+      (trimmedLabel.length > 0 || (isOverlay && w.provenance === "personal"));
+    const displayLabel = isOverlay && w.provenance === "personal"
+      ? `${trimmedLabel ? `${trimmedLabel} · ` : ""}${tV08(lang, "userWireBadge")}`
+      : trimmedLabel;
+
+    return (
+      <g
+        key={w.id}
+        opacity={w.alpha}
+        onPointerEnter={() => setHoveredWireId(w.id)}
+        onPointerLeave={() => setHoveredWireId((cur) => (cur === w.id ? null : cur))}
+        onClick={(e) => {
+          e.stopPropagation();
+          setSelectedWireId(w.id);
+          setSelectedPinId(null);
+        }}
+        style={{ cursor: "pointer" }}
+      >
+        {/* 16px transparent hit-path */}
+        <path d={d} stroke="transparent" strokeWidth={16} fill="none" style={{ pointerEvents: "stroke" }} />
+        {needsWireHalo(w.color, "#111827") && (
+          <path d={d} stroke="rgba(255,255,255,0.65)" strokeWidth={w.thickness + 3} fill="none" />
+        )}
+        {w.provenance === "fact" ? (
+          <>
+            <path d={d} stroke={w.color} strokeWidth={w.thickness + 3} fill="none" />
+            <path d={d} stroke="var(--bg-obsidian)" strokeWidth={Math.max(1, w.thickness - 0.5)} fill="none" />
+          </>
+        ) : (
+          <path
+            d={d}
+            stroke={w.color}
+            strokeWidth={w.thickness}
+            strokeDasharray={w.provenance === "suggested" ? "8 5" : undefined}
+            fill="none"
+          />
+        )}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={isOverlay ? 8 : 6}
+          fill={w.color}
+          stroke="var(--bg-obsidian)"
+          strokeWidth={2}
+          className="cb-wire-midpoint"
+          style={{ pointerEvents: "auto" }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            setSelectedWireId(w.id);
+            try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+            dragRef.current = {
+              kind: "midpoint",
+              wireId: w.id,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              origOx: ox,
+              origOy: oy,
+              moved: false,
+              snapshot: activeBoard,
+            };
+          }}
+        />
+        {showLabelText && displayLabel && (
+          <g transform={`translate(${cx}, ${cy - 16})`} style={{ pointerEvents: "none" }}>
+            <rect
+              x={-Math.max(36, displayLabel.length * 3.8 + 10)}
+              y={-12}
+              width={Math.max(72, displayLabel.length * 7.6 + 20)}
+              height={20}
+              rx={6}
+              className="cb-wire-pill"
+            />
+            <text x={0} y={2} fontSize={11} className="cb-wire-label" textAnchor="middle">
+              {displayLabel}
+            </text>
+          </g>
+        )}
+      </g>
+    );
+  };
+
   return (
     <div ref={shellRef} className={`cb-shell${fullscreen ? " is-fullscreen" : ""}`}>
       <header className="cb-toolbar">
         <div className="cb-toolbar__primary">
           <strong className="cb-toolbar__title">{tV08(lang, "caseBoardTitle")}: {activeBoard.title}</strong>
-          <select
-            className="cb-select"
-            aria-label="Select Case Board"
-            value={activeBoard.id}
-            onChange={(e) => navigate(`#/case/${encodeURIComponent(e.target.value)}`)}
-          >
-            {boards.map((b) => (
-              <option key={b.id} value={b.id}>{b.title} ({b.pins.length})</option>
-            ))}
-          </select>
+
+          {/* Scrollable Custom Board Switcher */}
+          <div className="cb-board-switcher" style={{ position: "relative" }}>
+            <button
+              type="button"
+              className="cb-select cb-board-switcher__btn"
+              aria-haspopup="listbox"
+              aria-expanded={boardSwitcherOpen}
+              aria-label="Select Case Board"
+              onClick={() => setBoardSwitcherOpen((o) => !o)}
+            >
+              <span>{activeBoard.title} · {activeBoard.pins.length} pins</span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            {boardSwitcherOpen && (
+              <div
+                className="cb-board-switcher__menu"
+                role="listbox"
+                aria-label="Case Boards List"
+                onPointerDown={(e) => e.stopPropagation()}
+                onWheel={(e) => e.stopPropagation()}
+              >
+                <div className="cb-board-switcher__list">
+                  {boards.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      role="option"
+                      aria-selected={b.id === activeBoard.id}
+                      className={`cb-board-switcher__option${b.id === activeBoard.id ? " is-active" : ""}`}
+                      onClick={() => {
+                        setBoardSwitcherOpen(false);
+                        navigate(`#/case/${encodeURIComponent(b.id)}`);
+                      }}
+                    >
+                      <span>{b.title}</span>
+                      <small>{b.pins.length} pins, {b.wires.length} wires</small>
+                    </button>
+                  ))}
+                </div>
+                <div className="cb-board-switcher__new">
+                  <input
+                    type="text"
+                    placeholder="New board title..."
+                    aria-label="New board title"
+                    value={newBoardName}
+                    onChange={(e) => setNewBoardName(e.target.value)}
+                  />
+                  <button type="button" className="cb-btn" onClick={handleCreateNewBoard} disabled={!newBoardName.trim()}>
+                    + New
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="cb-toolbar__controls">
@@ -466,7 +861,6 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               {tV08(lang, "viewList")}
             </button>
           </div>
-
           <button
             type="button"
             className="cb-btn cb-overflow-trigger"
@@ -487,14 +881,24 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             value={searchBoard}
             onChange={(e) => setSearchBoard(e.target.value)}
           />
-          <button type="button" className="cb-btn" onClick={() => {
-            const res = undoBoard(undoStack, activeBoard);
-            if (res) { setUndoStack(res.stack); setBoards((p) => p.map((b) => b.id === activeBoard.id ? res.board : b)); }
-          }} disabled={undoStack.past.length === 0}>Undo</button>
-          <button type="button" className="cb-btn" onClick={() => {
-            const res = redoBoard(undoStack, activeBoard);
-            if (res) { setUndoStack(res.stack); setBoards((p) => p.map((b) => b.id === activeBoard.id ? res.board : b)); }
-          }} disabled={undoStack.future.length === 0}>Redo</button>
+          <button
+            type="button"
+            className="cb-btn"
+            title={undoLabel ? `Undo: ${undoLabel}` : "Nothing to undo"}
+            onClick={handleUndo}
+            disabled={undoStack.past.length === 0}
+          >
+            Undo{undoLabel ? ` (${undoLabel})` : ""}
+          </button>
+          <button
+            type="button"
+            className="cb-btn"
+            title={redoLabel ? `Redo: ${redoLabel}` : "Nothing to redo"}
+            onClick={handleRedo}
+            disabled={undoStack.future.length === 0}
+          >
+            Redo
+          </button>
         </div>
       </header>
 
@@ -515,6 +919,11 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             {hex} ({cnt})
           </button>
         ))}
+        {connectSourcePinId && (
+          <span className="cb-status-msg" role="status">
+            Click another pin to connect wire (Esc to cancel)
+          </span>
+        )}
       </div>
 
       {statusMsg && <p role="status" className="cb-status-msg">{statusMsg}</p>}
@@ -524,8 +933,19 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
           ref={canvasWrapRef}
           className="cb-canvas-wrap"
           aria-label="Case Board 2D Pinboard"
+          onDoubleClick={(e) => {
+            if ((e.target as HTMLElement).closest(".cb-pin, .cb-frame-title, .cb-fab, .cb-fab-sheet, .cb-hud-pill")) return;
+            setSpawnPos(clientToWorld(e.clientX, e.clientY));
+            setFabTab("create");
+            setCreateKind("note");
+            setFabOpen(true);
+          }}
           onPointerDown={(e) => {
-            if ((e.target as HTMLElement).closest(".cb-pin, .cb-wire-midpoint, .cb-minimap")) return;
+            if ((e.target as HTMLElement).closest(".cb-pin, .cb-wire-midpoint, .cb-minimap, .cb-frame-title, .cb-frame__resize, .cb-fab, .cb-fab-sheet, .cb-hud-pill, .cb-context-menu, .cb-wire-inspector")) return;
+            setContextMenu(null);
+            setBoardSwitcherOpen(false);
+            setSelectedPinId(null);
+            setSelectedWireId(null);
             try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
             dragRef.current = {
               kind: "pan",
@@ -533,8 +953,6 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               startClientY: e.clientY,
               origCamX: activeBoard.camera.x,
               origCamY: activeBoard.camera.y,
-              moved: false,
-              snapshot: activeBoard,
             };
           }}
           onPointerMove={onCanvasPointerMove}
@@ -547,37 +965,123 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               transform: `translate3d(${activeBoard.camera.x}px, ${activeBoard.camera.y}px, 0) scale(${activeBoard.camera.zoom})`,
             }}
           >
+            {/* Layer 1: Frames (body pointer-events: none; title & resize handle interactive) */}
             {activeBoard.frames.map((f) => (
               <div
                 key={f.id}
                 className="cb-frame"
-                style={{
-                  left: f.x,
-                  top: f.y,
-                  width: f.width,
-                  height: f.height,
-                  borderColor: f.color,
-                }}
+                style={{ left: f.x, top: f.y, width: f.width, height: f.height, borderColor: f.color }}
               >
-                <small className="cb-frame-title">
+                <div
+                  className="cb-frame-title"
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    e.stopPropagation();
+                    try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                    dragRef.current = {
+                      kind: "frame",
+                      frameId: f.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origX: f.x,
+                      origY: f.y,
+                      moved: false,
+                      snapshot: activeBoard,
+                    };
+                  }}
+                >
                   <span className="cb-swatch" style={{ background: f.color }} />
-                  {f.title}
-                </small>
+                  <span>{f.title}</span>
+                  <button
+                    type="button"
+                    className="cb-frame-del"
+                    aria-label={`Delete frame ${f.title}`}
+                    onClick={() => commitBoardUpdate((b) => ({ ...b, frames: b.frames.filter((x) => x.id !== f.id) }), `Delete frame "${f.title}"`)}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div
+                  role="separator"
+                  aria-label={`Resize frame ${f.title}`}
+                  className="cb-frame__resize"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                    dragRef.current = {
+                      kind: "frame-resize",
+                      frameId: f.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origW: f.width,
+                      origH: f.height,
+                      moved: false,
+                      snapshot: activeBoard,
+                    };
+                  }}
+                />
               </div>
             ))}
 
+            {/* Layer 2: Inactive Wires SVG (overflow: visible; never clips) */}
+            <svg width={1} height={1} className="cb-wires-svg" aria-hidden="true">
+              {inactiveWires.map((w) => renderWireGroup(w, false))}
+            </svg>
+
+            {/* Layer 3 & 4: Pins */}
             {filteredPins.map((pin: CasePin) => {
               const pw = pin.width ?? 220;
               const ph = pin.height ?? 116;
+              const isSelected = selectedPinId === pin.id;
+              const links = resolvePinLinks(pin);
+              const pinZ = isSelected ? 15 : 3 + Math.max(0, Math.min(10, pin.zIndex ?? 0));
               return (
                 <article
                   key={pin.id}
-                  className={`cb-pin${pin.grade === "Da'if" ? " is-daif" : ""}${pin.kind === "classical-anchor" ? " is-anchor" : ""}${selectedPinId === pin.id ? " is-selected" : ""}`}
-                  style={{ left: pin.x, top: pin.y, width: pw, minHeight: ph }}
+                  tabIndex={0}
+                  aria-label={pin.title}
+                  className={`cb-pin${pin.grade === "Da'if" ? " is-daif" : ""}${pin.kind === "classical-anchor" ? " is-anchor" : ""}${isSelected ? " is-selected" : ""}${pin.locked ? " is-locked" : ""}`}
+                  style={{ left: pin.x, top: pin.y, width: pw, minHeight: ph, zIndex: pinZ }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedPinId(pin.id);
+                    setContextMenu({ pinId: pin.id, x: e.clientX, y: e.clientY });
+                  }}
                   onPointerDown={(e) => {
                     if ((e.target as HTMLElement).closest("button, a, input, select, .cb-pin__port, .cb-pin__resize")) return;
                     e.stopPropagation();
+                    if (connectSourcePinId && connectSourcePinId !== pin.id) {
+                      const safeHex = normalizeHex(wireHex) ?? "#d4af37";
+                      commitBoardUpdate((b) => ({
+                        ...b,
+                        wires: [
+                          ...b.wires,
+                          {
+                            id: `w-${Date.now()}`,
+                            fromPinId: connectSourcePinId,
+                            toPinId: pin.id,
+                            provenance: wireProv,
+                            color: safeHex,
+                            alpha: wireAlpha,
+                            thickness: wireThick,
+                            curve: wireCurve,
+                            arrow: wireArrow,
+                          },
+                        ],
+                        updatedAt: new Date().toISOString(),
+                      }), "Connect wire");
+                      setConnectSourcePinId(null);
+                      setStatusMsg("Wire connected.");
+                      return;
+                    }
                     setSelectedPinId(pin.id);
+                    setSelectedWireId(null);
+                    setContextMenu(null);
+                    longPressTimerRef.current = window.setTimeout(() => {
+                      setContextMenu({ pinId: pin.id, x: e.clientX, y: e.clientY });
+                    }, 450);
+                    if (pin.locked) return;
                     try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
                     dragRef.current = {
                       kind: "pin",
@@ -590,27 +1094,60 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                       snapshot: activeBoard,
                     };
                   }}
-                  onClick={() => setSelectedPinId(pin.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedPinId(pin.id);
+                  }}
                 >
                   <header className="cb-pin__head">
                     <strong dir="auto">{pin.title}</strong>
-                    {pin.grade === "Da'if" && (
-                      <span className="cb-daif-badge">
-                        ! {tV08(lang, "gradeDaifStudy")}
-                      </span>
-                    )}
+                    <div className="cb-pin__head-actions">
+                      {pin.locked && <span className="cb-lock-badge" title="Locked">🔒</span>}
+                      {pin.grade === "Da'if" && (
+                        <span className="cb-daif-badge">! {tV08(lang, "gradeDaifStudy")}</span>
+                      )}
+                      <button
+                        type="button"
+                        className="cb-pin__menu-btn"
+                        aria-label={`Actions for ${pin.title}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                          setSelectedPinId(pin.id);
+                          setContextMenu({ pinId: pin.id, x: rect.left, y: rect.bottom + 4 });
+                        }}
+                      >
+                        ⋯
+                      </button>
+                    </div>
                   </header>
                   {!lodCollapsed && (
                     <>
                       {pin.subtitle && <small dir="auto" className="cb-pin__sub">{pin.subtitle}</small>}
                       {pin.kind === "image" && pin.attachment?.dataUrl && (
-                        <img
-                          className="cb-pin__img"
-                          src={pin.attachment.dataUrl}
-                          alt={pin.altText || pin.title}
-                        />
+                        <img className="cb-pin__img" src={pin.attachment.dataUrl} alt={pin.altText || pin.title} />
                       )}
                       <p dir="auto" className="cb-pin__body">{pin.body}</p>
+                      {(links.internalHref || links.externalHref) && (
+                        <div className="cb-pin__links" onPointerDown={(e) => e.stopPropagation()}>
+                          {links.internalHref && (
+                            <a className="cb-pin__link-chip" href={links.internalHref}>
+                              {links.internalLabel || "Open"}
+                            </a>
+                          )}
+                          {links.externalHref && (
+                            <a
+                              className="cb-pin__link-chip"
+                              href={links.externalHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {links.externalLabel || "Link ↗"}
+                            </a>
+                          )}
+                        </div>
+                      )}
                       {pin.isUnverifiedOffline && <small className="cb-offline-note">Offline preview · Tap to verify</small>}
                     </>
                   )}
@@ -626,128 +1163,350 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                         try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
                         const sx = side === "left" ? pin.x : side === "right" ? pin.x + pw : pin.x + pw / 2;
                         const sy = side === "top" ? pin.y : side === "bottom" ? pin.y + ph : pin.y + ph / 2;
-                        dragRef.current = { kind: "wire-port", fromPinId: pin.id, startX: sx, startY: sy, curX: sx, curY: sy };
+                        dragRef.current = { kind: "wire-port", fromPinId: pin.id, fromSide: side, startX: sx, startY: sy, curX: sx, curY: sy };
                         setDraftWire({ x1: sx, y1: sy, x2: sx, y2: sy });
                       }}
                     />
                   ))}
-                  <div
-                    role="separator"
-                    aria-label={`Resize ${pin.title}`}
-                    title="Drag to resize pin"
-                    className="cb-pin__resize"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-                      dragRef.current = {
-                        kind: "resize",
-                        pinId: pin.id,
-                        startClientX: e.clientX,
-                        startClientY: e.clientY,
-                        origW: pw,
-                        origH: ph,
-                        moved: false,
-                        snapshot: activeBoard,
-                      };
-                    }}
-                  />
-                </article>
-              );
-            })}
-
-            <svg
-              width={2400}
-              height={1600}
-              className={`cb-wires-svg${hoveredWireId || selectedWireId || draftWire ? " is-elevated" : ""}`}
-              aria-hidden="true"
-            >
-              {filteredWires.map((w) => {
-                const a = activeBoard.pins.find((p) => p.id === w.fromPinId);
-                const b = activeBoard.pins.find((p) => p.id === w.toPinId);
-                if (!a || !b) return null;
-                const { x1, y1, x2, y2 } = computePinPerimeterAnchor(a, b);
-                const ox = w.controlOffset?.x ?? 0;
-                const oy = w.controlOffset?.y ?? -36;
-                const cx = (x1 + x2) / 2 + ox;
-                const cy = (y1 + y2) / 2 + oy;
-                const useStraight = straightFastPath || w.curve === "straight";
-                const d = useStraight ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
-                return (
-                  <g
-                    key={w.id}
-                    opacity={w.alpha}
-                    onPointerEnter={() => setHoveredWireId(w.id)}
-                    onPointerLeave={() => setHoveredWireId(null)}
-                    onClick={() => setSelectedWireId(w.id)}
-                    style={{ pointerEvents: "auto", cursor: "pointer" }}
-                  >
-                    {needsWireHalo(w.color, "#111827") && (
-                      <path d={d} stroke="rgba(255,255,255,0.65)" strokeWidth={w.thickness + 3} fill="none" />
-                    )}
-                    {w.provenance === "fact" ? (
-                      <>
-                        <path d={d} stroke={w.color} strokeWidth={w.thickness + 3} fill="none" />
-                        <path d={d} stroke="var(--bg-obsidian)" strokeWidth={Math.max(1, w.thickness - 0.5)} fill="none" />
-                      </>
-                    ) : (
-                      <path
-                        d={d}
-                        stroke={w.color}
-                        strokeWidth={w.thickness}
-                        strokeDasharray={w.provenance === "suggested" ? "8 5" : undefined}
-                        fill="none"
-                      />
-                    )}
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={7}
-                      fill={w.color}
-                      stroke="var(--bg-obsidian)"
-                      strokeWidth={2}
-                      className="cb-wire-midpoint"
+                  {!pin.locked && (
+                    <div
+                      role="separator"
+                      aria-label={`Resize ${pin.title}`}
+                      title="Drag to resize pin"
+                      className="cb-pin__resize"
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        setSelectedWireId(w.id);
                         try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
                         dragRef.current = {
-                          kind: "midpoint",
-                          wireId: w.id,
+                          kind: "resize",
+                          pinId: pin.id,
                           startClientX: e.clientX,
                           startClientY: e.clientY,
-                          origOx: ox,
-                          origOy: oy,
+                          origW: pw,
+                          origH: ph,
                           moved: false,
                           snapshot: activeBoard,
                         };
                       }}
                     />
-                    {activeBoard.camera.zoom >= LOD_COLLAPSE_ZOOM && (
-                      <text x={cx} y={cy - 12} fontSize={11} className="cb-wire-label" textAnchor="middle">
-                        {w.provenance === "personal" ? `[${tV08(lang, "userWireBadge")}] ` : ""}
-                        {w.label || ""}
-                      </text>
-                    )}
-                  </g>
-                );
-              })}
-              {draftWire && (
-                <line
-                  x1={draftWire.x1}
-                  y1={draftWire.y1}
-                  x2={draftWire.x2}
-                  y2={draftWire.y2}
-                  stroke={normalizeHex(wireHex) ?? "#d4af37"}
-                  strokeWidth={2.5}
-                  strokeDasharray="6 4"
-                />
-              )}
-            </svg>
+                  )}
+                </article>
+              );
+            })}
+
+            {/* Layer 5: Single Active/Hovered/Draft Wire Overlay */}
+            {(overlayWire || draftWire) && (
+              <svg width={1} height={1} className="cb-wires-svg is-overlay" aria-hidden="true">
+                {overlayWire && renderWireGroup(overlayWire, true)}
+                {draftWire && (
+                  <line
+                    x1={draftWire.x1}
+                    y1={draftWire.y1}
+                    x2={draftWire.x2}
+                    y2={draftWire.y2}
+                    stroke={normalizeHex(wireHex) ?? "#d4af37"}
+                    strokeWidth={2.5}
+                    strokeDasharray="6 4"
+                  />
+                )}
+              </svg>
+            )}
           </div>
 
           {showMinimap && (
             <aside aria-label="Board Minimap" className="cb-minimap">
-              <small>Minimap · {activeBoard.pins.length} pins · {(activeBoard.camera.zoom * 100).toFixed(0)}%</small>
+              <small>Minimap · {activeBoard.pins.length} pins · {Math.round(activeBoard.camera.zoom * 100)}%</small>
+            </aside>
+          )}
+
+          {/* Selected Wire Inspector Pill */}
+          {selectedWire && (
+            <div className="cb-wire-inspector" role="region" aria-label="Wire Inspector" onPointerDown={(e) => e.stopPropagation()}>
+              <input
+                type="text"
+                aria-label="Wire label"
+                placeholder="Wire label..."
+                value={selectedWire.label || ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  mutateBoardLive((b) => ({
+                    ...b,
+                    wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, label: val || undefined } : w)),
+                  }));
+                }}
+              />
+              <input
+                type="color"
+                aria-label="Wire colour"
+                value={normalizeHex(selectedWire.color) ?? "#d4af37"}
+                onChange={(e) =>
+                  commitBoardUpdate(
+                    (b) => ({ ...b, wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, color: e.target.value } : w)) }),
+                    "Recolor wire",
+                  )
+                }
+              />
+              <button
+                type="button"
+                className="cb-btn"
+                onClick={() =>
+                  commitBoardUpdate(
+                    (b) => ({
+                      ...b,
+                      wires: b.wires.map((w) =>
+                        w.id === selectedWire.id ? { ...w, curve: w.curve === "curved" ? "straight" : "curved" } : w,
+                      ),
+                    }),
+                    "Toggle wire style",
+                  )
+                }
+              >
+                {selectedWire.curve === "curved" ? "Curved" : "Straight"}
+              </button>
+              <button
+                type="button"
+                className="cb-btn"
+                onClick={() =>
+                  commitBoardUpdate(
+                    (b) => ({
+                      ...b,
+                      wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, controlOffset: undefined } : w)),
+                    }),
+                    "Reset wire bend",
+                  )
+                }
+              >
+                Reset
+              </button>
+              <button type="button" className="cb-btn cb-btn--danger" onClick={() => handleDeleteWire(selectedWire.id)}>
+                Delete Wire
+              </button>
+            </div>
+          )}
+
+          {/* Minimal Bottom-Left Zoom HUD */}
+          <div className="cb-hud-pill" onPointerDown={(e) => e.stopPropagation()}>
+            <button type="button" aria-label="Zoom out" onClick={() => handleZoom(-0.15)}>−</button>
+            <span>{Math.round(activeBoard.camera.zoom * 100)}%</span>
+            <button type="button" aria-label="Zoom in" onClick={() => handleZoom(0.15)}>+</button>
+            <button type="button" onClick={handleFitAll}>{tV08(lang, "fitAll")}</button>
+          </div>
+
+          {/* Bottom-Right ➕ FAB */}
+          <button
+            type="button"
+            className="cb-fab"
+            aria-label={fabOpen ? "Close board actions" : "Open board actions and settings"}
+            aria-expanded={fabOpen}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setFabOpen((o) => !o)}
+          >
+            {fabOpen ? "✕" : "+"}
+          </button>
+
+          {/* 2-Tab FAB Sheet (Create | Settings & Tools) */}
+          {fabOpen && (
+            <aside
+              className="cb-fab-sheet"
+              role="dialog"
+              aria-label="Board Actions and Settings"
+              onPointerDown={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+            >
+              <div className="cb-fab-sheet__tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={fabTab === "create"}
+                  className={`cb-btn${fabTab === "create" ? " is-active" : ""}`}
+                  onClick={() => setFabTab("create")}
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={fabTab === "settings"}
+                  className={`cb-btn${fabTab === "settings" ? " is-active" : ""}`}
+                  onClick={() => setFabTab("settings")}
+                >
+                  Settings &amp; Tools
+                </button>
+              </div>
+
+              {fabTab === "create" && (
+                <div className="cb-fab-sheet__body">
+                  <div className="cb-fab-sheet__kinds" role="group" aria-label="Card Type">
+                    {([
+                      ["note", "Custom Note"],
+                      ["frame", "Frame / Group"],
+                      ["link", "External Link"],
+                      ["media", "Image / PDF"],
+                    ] as const).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className="cb-chip"
+                        aria-pressed={createKind === k}
+                        onClick={() => setCreateKind(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  {createKind === "note" && (
+                    <form onSubmit={handleCreateNote} className="cb-fab-form">
+                      <label>
+                        Title <span aria-hidden="true">*</span>
+                        <input
+                          required
+                          placeholder="Card title..."
+                          value={quickTitle}
+                          onChange={(e) => setQuickTitle(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        Note (optional)
+                        <textarea
+                          rows={3}
+                          placeholder="Reflection or study note..."
+                          value={quickBody}
+                          onChange={(e) => setQuickBody(e.target.value)}
+                        />
+                      </label>
+                      <div className="cb-pin-preview" aria-label="Card Preview">
+                        <strong>{quickTitle.trim() || "Card Title Preview"}</strong>
+                        <p>{quickBody.trim() || "Personal study note"}</p>
+                      </div>
+                      <button type="submit" className="cb-btn" disabled={!quickTitle.trim()}>
+                        + Add Custom Card
+                      </button>
+                    </form>
+                  )}
+
+                  {createKind === "frame" && (
+                    <form onSubmit={handleCreateFrame} className="cb-fab-form">
+                      <label>
+                        Group Title <span aria-hidden="true">*</span>
+                        <input
+                          required
+                          placeholder="e.g. Classical Tafsir Sources"
+                          value={frameTitle}
+                          onChange={(e) => setFrameTitle(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        Border Colour
+                        <input type="color" value={normalizeHex(frameColor) ?? "#d4af37"} onChange={(e) => setFrameColor(e.target.value)} />
+                      </label>
+                      <button type="submit" className="cb-btn">+ Add Frame</button>
+                    </form>
+                  )}
+
+                  {createKind === "link" && (
+                    <form onSubmit={handleAddLink} className="cb-fab-form">
+                      <label>
+                        URL (https://) <span aria-hidden="true">*</span>
+                        <input
+                          required
+                          placeholder="https://quran.com/..."
+                          value={linkUrl}
+                          onChange={(e) => setLinkUrl(e.target.value)}
+                        />
+                      </label>
+                      <button type="submit" className="cb-btn" disabled={!linkUrl.trim()}>+ Pin Link</button>
+                    </form>
+                  )}
+
+                  {createKind === "media" && (
+                    <div className="cb-fab-form">
+                      <label>
+                        Alt text (optional)
+                        <input
+                          placeholder="Describe image or PDF..."
+                          value={uploadAlt}
+                          onChange={(e) => setUploadAlt(e.target.value)}
+                        />
+                      </label>
+                      <input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" onChange={handleFileUpload} />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {fabTab === "settings" && (
+                <div className="cb-fab-sheet__body">
+                  <div className="cb-fab-section">
+                    <strong>Board View &amp; Grid</strong>
+                    <div className="cb-fab-row">
+                      <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} /> Snap to 20px grid</label>
+                      <label><input type="checkbox" checked={showMinimap} onChange={(e) => setShowMinimap(e.target.checked)} /> Minimap</label>
+                      <button type="button" className="cb-btn" onClick={toggleFullscreen}>
+                        {fullscreen ? tV08(lang, "exitFullscreen") : tV08(lang, "fullscreen")}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="cb-fab-section">
+                    <strong>Default Wire Style (Drag from Pin Ports)</strong>
+                    <div className="cb-fab-row">
+                      <input
+                        type="color"
+                        aria-label={tV08(lang, "wireColor")}
+                        value={normalizeHex(wireHex) ?? "#d4af37"}
+                        onChange={(e) => {
+                          setWireHex(e.target.value);
+                          updatePersistedSettings({ lastWireStyle: { color: e.target.value, alpha: wireAlpha, thickness: wireThick, curve: wireCurve, arrow: wireArrow } });
+                        }}
+                      />
+                      <select value={wireProv} aria-label="Wire provenance" onChange={(e) => setWireProv(e.target.value as WireProvenance)}>
+                        <option value="personal">{tV08(lang, "provPersonal")}</option>
+                        <option value="suggested">{tV08(lang, "provSuggested")}</option>
+                        <option value="fact">{tV08(lang, "provFact")}</option>
+                      </select>
+                      <select value={wireCurve} aria-label="Wire curve" onChange={(e) => setWireCurve(e.target.value as "curved" | "straight")}>
+                        <option value="curved">Curved</option>
+                        <option value="straight">Straight</option>
+                      </select>
+                    </div>
+                    <div className="cb-fab-row">
+                      <label>Alpha <input type="range" min={0.2} max={1} step={0.1} value={wireAlpha} onChange={(e) => setWireAlpha(Number(e.target.value))} /></label>
+                      <label>Width <input type="range" min={1} max={6} step={0.5} value={wireThick} onChange={(e) => setWireThick(Number(e.target.value))} /></label>
+                      <label><input type="checkbox" checked={wireArrow} onChange={(e) => setWireArrow(e.target.checked)} /> Arrow</label>
+                    </div>
+                    {contrastWarning && <small style={{ color: "#fbbf24" }}>{tV08(lang, "contrastWarn")}</small>}
+                  </div>
+
+                  <div className="cb-fab-section">
+                    <strong>Suggestions &amp; Backup</strong>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={aiOptIn}
+                        onChange={(e) => {
+                          setAiOptIn(e.target.checked);
+                          updatePersistedSettings({ aiSuggestionsOptIn: e.target.checked });
+                        }}
+                      />{" "}
+                      {tV08(lang, "aiOptInLabel")}
+                    </label>
+                    {aiSuggestions.length > 0 && (
+                      <small>Matches: {aiSuggestions.map((s) => s.sharedKeyword).join(", ")}</small>
+                    )}
+                    <div className="cb-fab-row">
+                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .qcase.zip (${exportCaseZip(activeBoard).byteLength} bytes).`)}>Export .qcase.zip</button>
+                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .canvas (${exportToObsidianCanvas(activeBoard).nodes.length} nodes).`)}>Export .canvas</button>
+                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared Markdown (${exportCaseMarkdown(activeBoard).length} chars).`)}>Export .md</button>
+                      <button type="button" className="cb-btn" onClick={() => window.print?.()}>Print</button>
+                    </div>
+                    <label>
+                      Import (.qcase.zip / .canvas / .json):
+                      <input type="file" accept=".zip,.json,.canvas" onChange={handleImportFile} />
+                    </label>
+                  </div>
+                </div>
+              )}
             </aside>
           )}
         </div>
@@ -785,120 +1544,123 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
           </ul>
           <h3>Wires ({filteredWires.length})</h3>
           <ul>
-            {filteredWires.map((w) => (
-              <li key={w.id}>
-                {w.provenance} ({w.color}) {w.fromPinId} → {w.toPinId} {w.label || ""}
-              </li>
-            ))}
+            {filteredWires.map((w) => {
+              const fromTitle = activeBoard.pins.find((p) => p.id === w.fromPinId)?.title ?? "Pin";
+              const toTitle = activeBoard.pins.find((p) => p.id === w.toPinId)?.title ?? "Pin";
+              return (
+                <li key={w.id}>
+                  {w.provenance} ({w.color}) {fromTitle} → {toTitle} {w.label || ""}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
 
-      {/* 44px Thumb-Zone Bottom Controls */}
-      <div className="cb-bottom-bar">
-        <button type="button" onClick={() => handleZoom(-0.15)}>Zoom −</button>
-        <span>{Math.round(activeBoard.camera.zoom * 100)}%</span>
-        <button type="button" onClick={() => handleZoom(0.15)}>Zoom +</button>
-        <button type="button" onClick={handleFitAll}>{tV08(lang, "fitAll")}</button>
-        <button type="button" onClick={() => setShowMinimap((m) => !m)}>Minimap</button>
-        <button type="button" onClick={toggleFullscreen}>
-          {fullscreen ? tV08(lang, "exitFullscreen") : tV08(lang, "fullscreen")}
-        </button>
-      </div>
-
-      {/* Quick Pin, Wire Styling, Uploads, Import/Export & AI Opt-in Drawer */}
-      <details>
-        <summary>{tV08(lang, "evidenceDrawer")} &amp; Tools</summary>
-        <form onSubmit={handleQuickPin} style={{ display: "grid", gap: 6, marginTop: 8 }}>
-          <input placeholder="Quick Pin title..." value={quickTitle} onChange={(e) => setQuickTitle(e.target.value)} />
-          <textarea placeholder="Study note..." value={quickBody} onChange={(e) => setQuickBody(e.target.value)} />
-          <button type="submit">{tV08(lang, "quickPin")}</button>
-        </form>
-
-        <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
-          <strong>Wire Customiser (Any #RRGGBB)</strong>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            <select value={wireFrom} onChange={(e) => setWireFrom(e.target.value)}>
-              <option value="">From pin...</option>
-              {activeBoard.pins.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-            </select>
-            <select value={wireTo} onChange={(e) => setWireTo(e.target.value)}>
-              <option value="">To pin...</option>
-              {activeBoard.pins.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-            </select>
-            <input type="color" aria-label={tV08(lang, "wireColor")} value={normalizeHex(wireHex) ?? "#d4af37"} onChange={(e) => setWireHex(e.target.value)} />
-            <input type="text" aria-label="Hex colour" value={wireHex} onChange={(e) => setWireHex(e.target.value)} style={{ width: 90 }} />
-            <select value={wireProv} onChange={(e) => setWireProv(e.target.value as WireProvenance)}>
-              <option value="personal">{tV08(lang, "provPersonal")}</option>
-              <option value="suggested">{tV08(lang, "provSuggested")}</option>
-              <option value="fact">{tV08(lang, "provFact")}</option>
-            </select>
-            <input placeholder="Wire label..." value={wireLabel} onChange={(e) => setWireLabel(e.target.value)} />
-            <button type="button" onClick={handleAddWire}>Connect Wire</button>
+      {/* Pin Context Menu */}
+      {contextMenu && (() => {
+        const pin = activeBoard.pins.find((p) => p.id === contextMenu.pinId);
+        if (!pin) return null;
+        const links = resolvePinLinks(pin);
+        return (
+          <div
+            className="cb-context-menu"
+            role="menu"
+            aria-label={`Actions for ${pin.title}`}
+            style={{ left: Math.min(contextMenu.x, window.innerWidth - 210), top: Math.min(contextMenu.y, window.innerHeight - 300) }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button type="button" role="menuitem" onClick={() => {
+              setEditingPin({ id: pin.id, title: pin.title, subtitle: pin.subtitle || "", body: pin.body });
+              setContextMenu(null);
+            }}>Edit Card</button>
+            <button type="button" role="menuitem" onClick={() => {
+              setConnectSourcePinId(pin.id);
+              setContextMenu(null);
+            }}>Connect Wire</button>
+            <button type="button" role="menuitem" onClick={() => handleDuplicatePin(pin.id)}>Duplicate</button>
+            <button type="button" role="menuitem" onClick={() => handleToggleLockPin(pin.id)}>
+              {pin.locked ? "Unlock" : "Lock"}
+            </button>
+            <button type="button" role="menuitem" onClick={() => handleBringToFront(pin.id)}>Bring to Front</button>
+            <button type="button" role="menuitem" onClick={() => handleSendToBack(pin.id)}>Send to Back</button>
+            {(links.internalHref || links.externalHref) && (
+              <a
+                role="menuitem"
+                href={links.internalHref || links.externalHref}
+                target={links.internalHref ? undefined : "_blank"}
+                rel={links.internalHref ? undefined : "noopener noreferrer"}
+                onClick={() => setContextMenu(null)}
+              >
+                Open Source
+              </a>
+            )}
+            <button type="button" role="menuitem" className="is-danger" onClick={() => handleDeletePin(pin.id)}>
+              Delete Pin
+            </button>
           </div>
-          {contrastWarning && <small style={{ color: "#fbbf24" }}>{tV08(lang, "contrastWarn")}</small>}
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            <label>Alpha <input type="range" min={0.2} max={1} step={0.1} value={wireAlpha} onChange={(e) => setWireAlpha(Number(e.target.value))} /></label>
-            <label>Thickness <input type="range" min={1} max={6} step={0.5} value={wireThick} onChange={(e) => setWireThick(Number(e.target.value))} /></label>
-            <select value={wireCurve} onChange={(e) => setWireCurve(e.target.value as "curved" | "straight")}>
-              <option value="curved">Curved</option>
-              <option value="straight">Straight</option>
-            </select>
-            <label><input type="checkbox" checked={wireArrow} onChange={(e) => setWireArrow(e.target.checked)} /> Arrow</label>
-          </div>
-        </div>
+        );
+      })()}
 
-        <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
-          <strong>Local Uploads &amp; External Links</strong>
-          <input placeholder="Alt text for image/PDF..." value={uploadAlt} onChange={(e) => setUploadAlt(e.target.value)} />
-          <input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" onChange={handleFileUpload} />
-          <div style={{ display: "flex", gap: 6 }}>
-            <input placeholder="https://quran.com/..." value={linkUrl} onChange={(e) => setLinkUrl(e.target.value)} />
-            <button type="button" onClick={handleAddLink}>Pin Link</button>
-          </div>
+      {/* Pin Edit Modal */}
+      {editingPin && (
+        <div className="cb-edit-backdrop" onClick={() => setEditingPin(null)}>
+          <form
+            className="cb-edit-modal"
+            role="dialog"
+            aria-label="Edit Pin"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              commitBoardUpdate(
+                (b) => ({
+                  ...b,
+                  pins: b.pins.map((p) =>
+                    p.id === editingPin.id
+                      ? { ...p, title: editingPin.title.trim() || p.title, subtitle: editingPin.subtitle.trim() || undefined, body: editingPin.body }
+                      : p,
+                  ),
+                }),
+                `Edit "${editingPin.title}"`,
+              );
+              setEditingPin(null);
+            }}
+          >
+            <h3>Edit Card</h3>
+            <label>Title <input value={editingPin.title} onChange={(e) => setEditingPin({ ...editingPin, title: e.target.value })} required /></label>
+            <label>Subtitle <input value={editingPin.subtitle} onChange={(e) => setEditingPin({ ...editingPin, subtitle: e.target.value })} /></label>
+            <label>Note <textarea rows={4} value={editingPin.body} onChange={(e) => setEditingPin({ ...editingPin, body: e.target.value })} /></label>
+            <div className="cb-fab-row">
+              <button type="submit" className="cb-btn">Save</button>
+              <button type="button" className="cb-btn" onClick={() => setEditingPin(null)}>Cancel</button>
+            </div>
+          </form>
         </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-          <label>
-            <input
-              type="checkbox"
-              checked={aiOptIn}
-              onChange={(e) => {
-                setAiOptIn(e.target.checked);
-                updatePersistedSettings({ aiSuggestionsOptIn: e.target.checked });
-              }}
-            />{" "}
-            {tV08(lang, "aiOptInLabel")}
-          </label>
-          {aiSuggestions.length > 0 && (
-            <small>Local keyword matches: {aiSuggestions.map((s) => `${s.sharedKeyword}`).join(", ")}</small>
-          )}
-        </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-          <button type="button" onClick={() => {
-            const bytes = exportCaseZip(activeBoard);
-            setStatusMsg(`Prepared .qcase.zip (${bytes.byteLength} bytes).`);
-          }}>Export .qcase.zip</button>
-          <button type="button" onClick={() => {
-            const canvas = exportToObsidianCanvas(activeBoard);
-            setStatusMsg(`Prepared .canvas v1.0 (${canvas.nodes.length} nodes).`);
-          }}>Export .canvas</button>
-          <button type="button" onClick={() => {
-            const md = exportCaseMarkdown(activeBoard);
-            setStatusMsg(`Prepared Markdown (${md.length} chars).`);
-          }}>Export .md</button>
-          <button type="button" onClick={() => window.print?.()}>Print</button>
-          <label>
-            Import (.qcase.zip / .canvas / .json): <input type="file" accept=".zip,.json,.canvas" onChange={handleImportFile} />
-          </label>
-        </div>
-      </details>
-
-      {selectedPinId && (
-        <small>Selected Pin: {selectedPinId} {selectedWireId ? `· Wire: ${selectedWireId}` : ""}</small>
       )}
-      <footer style={{ fontSize: 12, opacity: 0.8 }}>{tV08(lang, "notAFatwa")}</footer>
+
+      {/* Human-Readable Selection Status (zero raw IDs) */}
+      {(selectedPin || selectedWire) && (
+        <small className="cb-selection-status">
+          {selectedPin
+            ? `Selected: ${selectedPin.title}${selectedPin.locked ? " (Locked)" : ""}`
+            : selectedWire
+              ? `Selected Wire: ${selectedWire.label || selectedWire.provenance}`
+              : ""}
+        </small>
+      )}
+
+      {toastMsg && (
+        <ActionToast
+          message={toastMsg}
+          onUndo={() => {
+            handleUndo();
+            setToastMsg(null);
+          }}
+          onDismiss={() => setToastMsg(null)}
+        />
+      )}
+
+      <footer style={{ fontSize: 12, opacity: 0.8 }}>{tV08(lang, "notAFatwa")} · Session undo history</footer>
     </div>
   );
 }

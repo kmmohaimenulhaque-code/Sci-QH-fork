@@ -21,7 +21,9 @@ import {
   type AtlasNode,
   type AtlasEdge,
 } from "../lib/neural-40k";
-import { addPinsWithDedupe, loadCaseBoards, saveCaseBoards, type CaseBoard, type HadithGrade } from "../lib/case-board";
+import { addPinsWithDedupe, loadCaseBoards, pinToSelectedBoard, saveCaseBoards, type CaseBoard, type CasePin, type HadithGrade } from "../lib/case-board";
+import { navigate } from "../lib/router";
+import { ActionToast, BoardPickerPopover } from "./BoardPickerPopover";
 import { STARTER_TEMPLATES } from "../lib/case-templates";
 import { loadPersistedSettings, updatePersistedSettings } from "../lib/persistence";
 import {
@@ -205,6 +207,13 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   const [caseBoards, setCaseBoards] = useState<CaseBoard[]>(() => loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
   const [targetBoardId, setTargetBoardId] = useState<string>(() => initialPersisted.activeCaseBoardId || caseBoards[0]?.id || "");
   const [casePinNotice, setCasePinNotice] = useState<string>("");
+  const [boardPickerOpen, setBoardPickerOpen] = useState(false);
+  const [pinToast, setPinToast] = useState<{
+    message: string;
+    boardId: string;
+    prevBoards: CaseBoard[];
+    item: Omit<CasePin, "id" | "x" | "y">;
+  } | null>(null);
   const [atlasState, setAtlasState] = useState<{ nodes: AtlasNode[]; edges: AtlasEdge[] }>(() => buildRoot40kAtlas());
 
   useEffect(() => {
@@ -1891,28 +1900,96 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
                     Expand 40K Branch
                   </button>
                 )}
-                <select
-                  aria-label="Target Case Board"
-                  value={targetBoardId}
-                  onChange={(e) => setTargetBoardId(e.target.value)}
-                >
-                  {caseBoards.map((b) => (
-                    <option key={b.id} value={b.id}>{b.title}</option>
-                  ))}
-                  <option value="__new__">+ New Case Board</option>
-                </select>
-                <button
-                  type="button"
-                  className="chip neural-target-btn is-active"
-                  onClick={() => addSelectedNodeToCaseBoard(selectedNode)}
-                >
-                  + Add to Case Board
-                </button>
+                <div style={{ position: "relative" }}>
+                  <button
+                    type="button"
+                    className="chip neural-target-btn is-active"
+                    aria-expanded={boardPickerOpen}
+                    onClick={() => {
+                      setCaseBoards(loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
+                      setBoardPickerOpen((o) => !o);
+                    }}
+                  >
+                    + Add to Case Board
+                  </button>
+                  {boardPickerOpen && (
+                    <BoardPickerPopover
+                      boards={caseBoards}
+                      lastUsedBoardId={targetBoardId}
+                      itemCanonicalKey={(selectedNode as { entryId?: string }).entryId ? `entry:${(selectedNode as { entryId?: string }).entryId}` : `atlas:${selectedNode.id}`}
+                      onSelectBoard={(boardId) => {
+                        const item: Omit<CasePin, "id" | "x" | "y"> = {
+                          kind: selectedNode.entryType === "hadith" ? "hadith" : selectedNode.kind === "entry" ? "ayah" : "personal-note",
+                          title: selectedNode.label,
+                          subtitle: selectedNode.subLabel,
+                          body: selectedNode.subLabel || selectedNode.label,
+                          grade: selectedNode.grade as HadithGrade | undefined,
+                          sourceRef: {
+                            kind: selectedNode.entryType === "hadith" ? "hadith" : "ayah",
+                            canonicalKey: (selectedNode as { entryId?: string }).entryId ? `entry:${(selectedNode as { entryId?: string }).entryId}` : `atlas:${selectedNode.id}`,
+                            entryId: (selectedNode as { entryId?: string }).entryId,
+                          },
+                          externalUrl: `#/neural?focus=${encodeURIComponent(selectedNode.id)}`,
+                        };
+                        const prev = loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build()));
+                        const res = pinToSelectedBoard(prev, boardId, item);
+                        saveCaseBoards(res.boards);
+                        setCaseBoards(res.boards);
+                        setTargetBoardId(res.targetBoard.id);
+                        updatePersistedSettings({ activeCaseBoardId: res.targetBoard.id });
+                        setBoardPickerOpen(false);
+                        const msg = `Pinned "${selectedNode.label}" to ${res.targetBoard.title}.`;
+                        setCasePinNotice(msg);
+                        setPinToast({ message: msg, boardId: res.targetBoard.id, prevBoards: prev, item });
+                      }}
+                      onCreateBoard={(title) => {
+                        const item: Omit<CasePin, "id" | "x" | "y"> = {
+                          kind: selectedNode.entryType === "hadith" ? "hadith" : selectedNode.kind === "entry" ? "ayah" : "personal-note",
+                          title: selectedNode.label,
+                          subtitle: selectedNode.subLabel,
+                          body: selectedNode.subLabel || selectedNode.label,
+                          grade: selectedNode.grade as HadithGrade | undefined,
+                          sourceRef: {
+                            kind: selectedNode.entryType === "hadith" ? "hadith" : "ayah",
+                            canonicalKey: (selectedNode as { entryId?: string }).entryId ? `entry:${(selectedNode as { entryId?: string }).entryId}` : `atlas:${selectedNode.id}`,
+                            entryId: (selectedNode as { entryId?: string }).entryId,
+                          },
+                          externalUrl: `#/neural?focus=${encodeURIComponent(selectedNode.id)}`,
+                        };
+                        const prev = loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build()));
+                        const res = pinToSelectedBoard(prev, null, item, title);
+                        saveCaseBoards(res.boards);
+                        setCaseBoards(res.boards);
+                        setTargetBoardId(res.targetBoard.id);
+                        updatePersistedSettings({ activeCaseBoardId: res.targetBoard.id });
+                        setBoardPickerOpen(false);
+                        const msg = `Pinned "${selectedNode.label}" to ${res.targetBoard.title}.`;
+                        setCasePinNotice(msg);
+                        setPinToast({ message: msg, boardId: res.targetBoard.id, prevBoards: prev, item });
+                      }}
+                      onClose={() => setBoardPickerOpen(false)}
+                    />
+                  )}
+                </div>
               </div>
               {casePinNotice && (
                 <p className="muted" role="status" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
-                  {casePinNotice} <a href={`#/case/${encodeURIComponent(targetBoardId || caseBoards[0]?.id || "")}`}>Open Case</a>
+                  {casePinNotice}
                 </p>
+              )}
+              {pinToast && (
+                <ActionToast
+                  message={pinToast.message}
+                  onOpenBoard={() => navigate(`#/case/${encodeURIComponent(pinToast.boardId)}`)}
+                  onChangeBoard={() => setBoardPickerOpen(true)}
+                  onUndo={() => {
+                    saveCaseBoards(pinToast.prevBoards);
+                    setCaseBoards(pinToast.prevBoards);
+                    setCasePinNotice("Undid Quick Pin.");
+                    setPinToast(null);
+                  }}
+                  onDismiss={() => setPinToast(null)}
+                />
               )}
             </aside>
           )}

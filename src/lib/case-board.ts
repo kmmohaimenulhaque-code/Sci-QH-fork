@@ -44,6 +44,8 @@ export interface CaseAttachment {
   altText: string;
 }
 
+export type PortSide = "top" | "right" | "bottom" | "left";
+
 export interface CasePin {
   id: string;
   kind: PinKind;
@@ -54,6 +56,8 @@ export interface CasePin {
   y: number;
   width?: number;
   height?: number;
+  locked?: boolean;
+  zIndex?: number;
   grade?: HadithGrade;
   gradedBy?: string;
   sourceRef?: SourceRef;
@@ -69,6 +73,8 @@ export interface CaseString {
   id: string;
   fromPinId: string;
   toPinId: string;
+  fromSide?: PortSide;
+  toSide?: PortSide;
   provenance: WireProvenance;
   color: string;
   alpha: number;
@@ -88,6 +94,7 @@ export interface CaseFrame {
   width: number;
   height: number;
   color: string;
+  locked?: boolean;
 }
 
 export interface CaseBoard {
@@ -220,37 +227,58 @@ export function buildBoardSpatialGrid(board: CaseBoard): SpatialGrid {
 
 // --- 50-Delta Undo / Redo Stack ---
 
-export interface BoardDeltaStack {
-  past: string[];
-  future: string[];
+export interface BoardDeltaEntry {
+  boardJson: string;
+  label: string;
 }
 
-export function pushBoardUndoSnapshot(stack: BoardDeltaStack, board: CaseBoard): BoardDeltaStack {
-  const snap = JSON.stringify(board);
-  const past = [...stack.past, snap];
+export interface BoardDeltaStack {
+  past: Array<BoardDeltaEntry | string>;
+  future: Array<BoardDeltaEntry | string>;
+}
+
+function unwrapDeltaEntry(entry: BoardDeltaEntry | string): BoardDeltaEntry {
+  return typeof entry === "string" ? { boardJson: entry, label: "Edit" } : entry;
+}
+
+export function peekUndoLabel(stack: BoardDeltaStack): string | null {
+  if (stack.past.length === 0) return null;
+  return unwrapDeltaEntry(stack.past[stack.past.length - 1]).label;
+}
+
+export function peekRedoLabel(stack: BoardDeltaStack): string | null {
+  if (stack.future.length === 0) return null;
+  return unwrapDeltaEntry(stack.future[0]).label;
+}
+
+export function pushBoardUndoSnapshot(stack: BoardDeltaStack, board: CaseBoard, label = "Edit"): BoardDeltaStack {
+  const entry: BoardDeltaEntry = { boardJson: JSON.stringify(board), label };
+  const past = [...stack.past, entry];
   if (past.length > MAX_UNDO_DELTAS) past.shift();
   return { past, future: [] };
 }
 
-export function undoBoard(stack: BoardDeltaStack, current: CaseBoard): { board: CaseBoard; stack: BoardDeltaStack } | null {
+export function undoBoard(stack: BoardDeltaStack, current: CaseBoard): { board: CaseBoard; stack: BoardDeltaStack; label: string } | null {
   if (stack.past.length === 0) return null;
   const past = [...stack.past];
-  const prevRaw = past.pop()!;
-  const future = [JSON.stringify(current), ...stack.future].slice(0, MAX_UNDO_DELTAS);
+  const prev = unwrapDeltaEntry(past.pop()!);
+  const future = [{ boardJson: JSON.stringify(current), label: prev.label }, ...stack.future].slice(0, MAX_UNDO_DELTAS);
   return {
-    board: JSON.parse(prevRaw) as CaseBoard,
+    board: JSON.parse(prev.boardJson) as CaseBoard,
     stack: { past, future },
+    label: prev.label,
   };
 }
 
-export function redoBoard(stack: BoardDeltaStack, current: CaseBoard): { board: CaseBoard; stack: BoardDeltaStack } | null {
+export function redoBoard(stack: BoardDeltaStack, current: CaseBoard): { board: CaseBoard; stack: BoardDeltaStack; label: string } | null {
   if (stack.future.length === 0) return null;
   const future = [...stack.future];
-  const nextRaw = future.shift()!;
-  const past = [...stack.past, JSON.stringify(current)].slice(-MAX_UNDO_DELTAS);
+  const next = unwrapDeltaEntry(future.shift()!);
+  const past = [...stack.past, { boardJson: JSON.stringify(current), label: next.label }].slice(-MAX_UNDO_DELTAS);
   return {
-    board: JSON.parse(nextRaw) as CaseBoard,
+    board: JSON.parse(next.boardJson) as CaseBoard,
     stack: { past, future },
+    label: next.label,
   };
 }
 
@@ -752,11 +780,18 @@ export function loadCaseBoards(fallbackStarterBoards: CaseBoard[] = []): CaseBoa
   }
 }
 
-export function saveCaseBoards(boards: CaseBoard[]): void {
+export function saveCaseBoards(boards: CaseBoard[]): { ok: true } | { ok: false; error: string } {
   try {
     localStorage.setItem(CASE_BOARDS_STORAGE_KEY, JSON.stringify(boards));
-  } catch {
-    /* ignore */
+    return { ok: true };
+  } catch (err) {
+    const isQuota = err instanceof Error && /quota/i.test(`${err.name} ${err.message}`);
+    return {
+      ok: false,
+      error: isQuota
+        ? "Browser storage quota exceeded — remove large images or export .qcase.zip."
+        : "Unable to save Case Boards to local storage.",
+    };
   }
 }
 
@@ -788,5 +823,240 @@ export function computePinPerimeterAnchor(
     y1: Math.round(fcY + dy * s1),
     x2: Math.round(tcX - dx * s2),
     y2: Math.round(tcY - dy * s2),
+  };
+}
+
+// --- v0.8.4 Direct Manipulation, Wire Fanning, Hyperlinks & Board Picker ---
+
+export function deletePinAtomic(board: CaseBoard, pinId: string): CaseBoard {
+  return {
+    ...board,
+    pins: board.pins.filter((p) => p.id !== pinId),
+    wires: board.wires.filter((w) => w.fromPinId !== pinId && w.toPinId !== pinId),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function duplicatePin(board: CaseBoard, pinId: string): { board: CaseBoard; newPin: CasePin | null } {
+  const orig = board.pins.find((p) => p.id === pinId);
+  if (!orig) return { board, newPin: null };
+  const maxZ = board.pins.reduce((m, p) => Math.max(m, p.zIndex ?? 0), 0);
+  const copy: CasePin = {
+    ...orig,
+    id: `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    x: orig.x + 28,
+    y: orig.y + 28,
+    locked: false,
+    zIndex: Math.min(10, maxZ + 1),
+  };
+  return {
+    board: {
+      ...board,
+      pins: [...board.pins, copy],
+      updatedAt: new Date().toISOString(),
+    },
+    newPin: copy,
+  };
+}
+
+export function deleteWireAtomic(board: CaseBoard, wireId: string): CaseBoard {
+  return {
+    ...board,
+    wires: board.wires.filter((w) => w.id !== wireId),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function computeParallelWireOffsets(wires: CaseString[]): Map<string, { ox: number; oy: number }> {
+  const groups = new Map<string, CaseString[]>();
+  for (const w of wires) {
+    const key = w.fromPinId < w.toPinId ? `${w.fromPinId}|${w.toPinId}` : `${w.toPinId}|${w.fromPinId}`;
+    const list = groups.get(key) ?? [];
+    list.push(w);
+    groups.set(key, list);
+  }
+  const out = new Map<string, { ox: number; oy: number }>();
+  for (const list of groups.values()) {
+    if (list.length === 1) {
+      out.set(list[0].id, { ox: 0, oy: -28 });
+      continue;
+    }
+    const mid = (list.length - 1) / 2;
+    list.forEach((w, idx) => {
+      const rank = idx - mid;
+      const sign = rank === 0 ? 1 : Math.sign(rank);
+      const mag = Math.abs(rank) < 0.1 ? 14 : Math.round(rank * 36);
+      out.set(w.id, { ox: Math.round(rank * 18), oy: sign === 0 ? -28 : mag * -1 - 12 });
+    });
+  }
+  return out;
+}
+
+export function computePinPortAnchor(
+  fromPin: Pick<CasePin, "x" | "y" | "width" | "height">,
+  toPin: Pick<CasePin, "x" | "y" | "width" | "height">,
+  fromSide?: PortSide,
+  toSide?: PortSide,
+): { x1: number; y1: number; x2: number; y2: number } {
+  const fallback = computePinPerimeterAnchor(fromPin, toPin);
+  const portCoord = (pin: Pick<CasePin, "x" | "y" | "width" | "height">, side: PortSide): { x: number; y: number } => {
+    const pw = pin.width ?? 220;
+    const ph = pin.height ?? 116;
+    if (side === "top") return { x: Math.round(pin.x + pw / 2), y: pin.y };
+    if (side === "bottom") return { x: Math.round(pin.x + pw / 2), y: pin.y + ph };
+    if (side === "left") return { x: pin.x, y: Math.round(pin.y + ph / 2) };
+    return { x: pin.x + pw, y: Math.round(pin.y + ph / 2) };
+  };
+  const p1 = fromSide ? portCoord(fromPin, fromSide) : { x: fallback.x1, y: fallback.y1 };
+  const p2 = toSide ? portCoord(toPin, toSide) : { x: fallback.x2, y: fallback.y2 };
+  return { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+}
+
+export interface PinResolvedLinks {
+  internalHref?: string;
+  internalLabel?: string;
+  externalHref?: string;
+  externalLabel?: string;
+}
+
+const SUNNAH_COLLECTION_SLUGS: Record<string, string> = {
+  bukhari: "bukhari",
+  muslim: "muslim",
+  abudawud: "abudawud",
+  tirmidhi: "tirmidhi",
+  nasai: "nasai",
+  ibnmajah: "ibnmajah",
+};
+
+export function resolvePinLinks(pin: CasePin): PinResolvedLinks {
+  const out: PinResolvedLinks = {};
+  if (pin.externalUrl) {
+    if (pin.externalUrl.startsWith("#/")) {
+      out.internalHref = pin.externalUrl;
+      out.internalLabel = "Open in App";
+    } else {
+      const safe = sanitizePinExternalUrl(pin.externalUrl);
+      if (safe.ok) {
+        out.externalHref = safe.url;
+        try {
+          out.externalLabel = `${new URL(safe.url).hostname.replace(/^www\./, "")} ↗`;
+        } catch {
+          out.externalLabel = "Open Link ↗";
+        }
+      }
+    }
+  }
+  const ref = pin.sourceRef;
+  if (!ref) return out;
+
+  if (ref.kind === "ayah") {
+    const parts = ref.canonicalKey.replace(/^ayah:/, "").split(":");
+    const surah = parts[0];
+    const ayah = parts[1];
+    if (ref.entryId) {
+      out.internalHref = `#/entry/${encodeURIComponent(ref.entryId)}`;
+      out.internalLabel = "Open Entry";
+    } else if (surah && ayah) {
+      out.internalHref = `#/search?q=${encodeURIComponent(`${surah}:${ayah}`)}`;
+      out.internalLabel = "Open in Search";
+    }
+    if (surah && ayah && !out.externalHref) {
+      out.externalHref = `https://quran.com/${encodeURIComponent(surah)}/${encodeURIComponent(ayah.split("-")[0])}`;
+      out.externalLabel = "Quran.com ↗";
+    }
+  } else if (ref.kind === "hadith") {
+    if (ref.book && ref.number) {
+      out.internalHref = `#/books/${encodeURIComponent(ref.book)}/${encodeURIComponent(ref.number)}`;
+      out.internalLabel = "Open in Books";
+      const slug = SUNNAH_COLLECTION_SLUGS[ref.book];
+      if (slug && !out.externalHref) {
+        out.externalHref = `https://sunnah.com/${slug}:${encodeURIComponent(ref.number)}`;
+        out.externalLabel = "Sunnah.com ↗";
+      }
+    } else if (ref.entryId) {
+      out.internalHref = `#/entry/${encodeURIComponent(ref.entryId)}`;
+      out.internalLabel = "Open Entry";
+    }
+  } else if (ref.kind === "curated" && ref.entryId) {
+    out.internalHref = `#/entry/${encodeURIComponent(ref.entryId)}`;
+    out.internalLabel = "Open Entry";
+  }
+
+  return out;
+}
+
+export function pinToSelectedBoard(
+  boards: CaseBoard[],
+  targetBoardId: string | null,
+  item: Omit<CasePin, "id" | "x" | "y">,
+  newBoardTitle?: string,
+  spaceId: StudySpaceId = "personal",
+): {
+  boards: CaseBoard[];
+  targetBoard: CaseBoard;
+  addedCount: number;
+  skippedDuplicates: number;
+} {
+  const trimmedNew = newBoardTitle?.trim();
+  if (trimmedNew) {
+    const fresh: CaseBoard = {
+      id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: trimmedNew,
+      spaceId,
+      isTemplateFork: false,
+      camera: { x: 0, y: 0, zoom: 1 },
+      frames: [],
+      pins: [],
+      wires: [],
+      updatedAt: new Date().toISOString(),
+    };
+    const res = addPinsWithDedupe(fresh, [item]);
+    return {
+      boards: [...boards, res.board],
+      targetBoard: res.board,
+      addedCount: res.addedCount,
+      skippedDuplicates: res.skippedDuplicates,
+    };
+  }
+
+  const chosen = boards.find((b) => b.id === targetBoardId) ?? boards[0];
+  if (!chosen) {
+    const fallback: CaseBoard = {
+      id: `case-${Date.now()}`,
+      title: "My Study Board",
+      spaceId,
+      isTemplateFork: false,
+      camera: { x: 0, y: 0, zoom: 1 },
+      frames: [],
+      pins: [],
+      wires: [],
+      updatedAt: new Date().toISOString(),
+    };
+    const res = addPinsWithDedupe(fallback, [item]);
+    return {
+      boards: [res.board],
+      targetBoard: res.board,
+      addedCount: res.addedCount,
+      skippedDuplicates: res.skippedDuplicates,
+    };
+  }
+
+  let addedCount = 0;
+  let skippedDuplicates = 0;
+  let updatedTarget = chosen;
+  const nextBoards = boards.map((b) => {
+    if (b.id !== chosen.id) return b;
+    const res = addPinsWithDedupe(b, [item]);
+    addedCount = res.addedCount;
+    skippedDuplicates = res.skippedDuplicates;
+    updatedTarget = res.board;
+    return res.board;
+  });
+
+  return {
+    boards: nextBoards,
+    targetBoard: updatedTarget,
+    addedCount,
+    skippedDuplicates,
   };
 }

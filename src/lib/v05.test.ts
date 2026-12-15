@@ -12,7 +12,7 @@ describe("v0.5.1 payoff-first, OS theme & UX regressions", () => {
   });
 
   it("bumps package.json version to 0.5.1", () => {
-    expect(pkg.version).toBe("0.8.3");
+    expect(pkg.version).toBe("0.8.4");
   });
 
   it("follows OS light/dark theme when no explicit theme is stored", () => {

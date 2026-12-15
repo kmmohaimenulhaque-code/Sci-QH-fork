@@ -12,7 +12,9 @@ import { pioneerFields, pioneerName, searchPioneers, usePioneerLocale } from "..
 import { SURAHS_114, clampSurahAyahRange } from "../lib/surahs";
 import { hydrateAyah, type HydrationResult } from "../lib/quran";
 import { loadPersistedSettings, updatePersistedSettings } from "../lib/persistence";
-import { addPinsWithDedupe, loadCaseBoards, saveCaseBoards } from "../lib/case-board";
+import { loadCaseBoards, pinToSelectedBoard, saveCaseBoards, type CaseBoard, type CasePin } from "../lib/case-board";
+import { ActionToast, BoardPickerPopover } from "./BoardPickerPopover";
+import { navigate } from "../lib/router";
 import { STARTER_TEMPLATES } from "../lib/case-templates";
 import { tV08 } from "../lib/i18n-v08";
 
@@ -53,6 +55,17 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
   const [jumpInput, setJumpInput] = useState("");
   const [hydration, setHydration] = useState<HydrationResult | null>(null);
   const [ayahStatus, setAyahStatus] = useState("");
+  const [boards, setBoards] = useState<CaseBoard[]>(() => loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
+  const [pickerTarget, setPickerTarget] = useState<{
+    anchorId: string;
+    item: Omit<CasePin, "id" | "x" | "y">;
+  } | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    boardId: string;
+    prevBoards: CaseBoard[];
+    item: Omit<CasePin, "id" | "x" | "y">;
+  } | null>(null);
   const PAGE_SIZE = 20;
 
   useEffect(() => {
@@ -100,20 +113,26 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
     );
   }, [surahRange, hydration, surahQuery]);
 
-  const pinAyahToBoard = (ayahNo: number, text: string) => {
-    const boards = loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build()));
-    const targetId = loadPersistedSettings().activeCaseBoardId || boards[0]?.id;
-    const updated = boards.map((b) => {
-      if (b.id !== targetId) return b;
-      return addPinsWithDedupe(b, [{
-        kind: "ayah",
-        title: `${surahRange.surah.name} ${surahRange.surah.number}:${ayahNo}`,
-        body: text || `Surah ${surahRange.surah.name} (${surahRange.surah.number}:${ayahNo}) — Quran Foundation Sync`,
-        sourceRef: { kind: "ayah", canonicalKey: `ayah:${surahRange.surah.number}:${ayahNo}` },
-      }]).board;
-    });
-    saveCaseBoards(updated);
-    setAyahStatus(`Pinned ${surahRange.surah.number}:${ayahNo} to Case Board.`);
+  const commitPinToBoard = (
+    item: Omit<CasePin, "id" | "x" | "y">,
+    targetBoardId: string | null,
+    newBoardTitle?: string,
+  ) => {
+    const currentBoards = loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build()));
+    const res = pinToSelectedBoard(currentBoards, targetBoardId, item, newBoardTitle);
+    const saved = saveCaseBoards(res.boards);
+    setBoards(res.boards);
+    updatePersistedSettings({ activeCaseBoardId: res.targetBoard.id });
+    setPickerTarget(null);
+    if (!saved.ok) {
+      setAyahStatus(saved.error);
+      return;
+    }
+    const msg = res.addedCount > 0
+      ? `Pinned "${item.title}" to ${res.targetBoard.title}.`
+      : `"${item.title}" is already on ${res.targetBoard.title}.`;
+    setAyahStatus(msg);
+    setToast({ message: msg, boardId: res.targetBoard.id, prevBoards: currentBoards, item });
   };
 
   const activeFilterCount =
@@ -266,13 +285,37 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
                     >
                       Copy Citation
                     </button>
-                    <button
-                      type="button"
-                      className="cb-btn"
-                      onClick={() => pinAyahToBoard(row.ayah, row.translation)}
-                    >
-                      + {tV08(lang, "quickPin")}
-                    </button>
+                    <div style={{ position: "relative" }}>
+                      <button
+                        type="button"
+                        className="cb-btn"
+                        aria-expanded={pickerTarget?.anchorId === `ayah-${row.ayah}`}
+                        onClick={() => {
+                          setBoards(loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
+                          setPickerTarget({
+                            anchorId: `ayah-${row.ayah}`,
+                            item: {
+                              kind: "ayah",
+                              title: `${surahRange.surah.name} ${surahRange.surah.number}:${row.ayah}`,
+                              body: `Surah ${surahRange.surah.name} (${surahRange.surah.number}:${row.ayah}) — Quran Foundation pointer`,
+                              sourceRef: { kind: "ayah", canonicalKey: `ayah:${surahRange.surah.number}:${row.ayah}` },
+                            },
+                          });
+                        }}
+                      >
+                        + {tV08(lang, "quickPin")}
+                      </button>
+                      {pickerTarget?.anchorId === `ayah-${row.ayah}` && (
+                        <BoardPickerPopover
+                          boards={boards}
+                          lastUsedBoardId={loadPersistedSettings().activeCaseBoardId ?? undefined}
+                          itemCanonicalKey={pickerTarget.item.sourceRef?.canonicalKey}
+                          onSelectBoard={(id) => commitPinToBoard(pickerTarget.item, id)}
+                          onCreateBoard={(title) => commitPinToBoard(pickerTarget.item, null, title)}
+                          onClose={() => setPickerTarget(null)}
+                        />
+                      )}
+                    </div>
                   </div>
                 </div>
                 {row.arabic && <p dir="rtl" className="books-arabic">{row.arabic}</p>}
@@ -386,17 +429,55 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
               topic ? topicName(locale, topic.id, topic.name) : null,
             ].filter(Boolean).join(sep);
             return (
-              <a key={e.id} className="topic-row" href={href.entry(e.id)}>
-                <span className="topic-row__main">
-                  <span className="ref-badge">{entryReference(e, lang)}</span>
-                  <span className="topic-row__title">{entryTitle(locale, e)}</span>
-                  <span className="topic-row__desc">
-                    {path}
-                    {" · "}{strengthLabel(lang, e.strength)}
+              <div key={e.id} className="topic-row topic-row--with-pin" style={{ position: "relative" }}>
+                <a className="topic-row__link" href={href.entry(e.id)}>
+                  <span className="topic-row__main">
+                    <span className="ref-badge">{entryReference(e, lang)}</span>
+                    <span className="topic-row__title">{entryTitle(locale, e)}</span>
+                    <span className="topic-row__desc">
+                      {path}
+                      {" · "}{strengthLabel(lang, e.strength)}
+                    </span>
                   </span>
-                </span>
-                <span className="chev-flip"><UiIcon name="chevR" size={18} /></span>
-              </a>
+                  <span className="chev-flip"><UiIcon name="chevR" size={18} /></span>
+                </a>
+                <button
+                  type="button"
+                  className="cb-btn"
+                  aria-label={`Quick Pin ${entryTitle(locale, e)}`}
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    setBoards(loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
+                    setPickerTarget({
+                      anchorId: `entry-${e.id}`,
+                      item: {
+                        kind: e.type === "hadith" ? "hadith" : "ayah",
+                        title: entryTitle(locale, e),
+                        subtitle: entryReference(e, lang),
+                        body: `${entryReference(e, lang)} — ${path}`,
+                        sourceRef: {
+                          kind: e.type === "hadith" ? "hadith" : "ayah",
+                          canonicalKey: `entry:${e.id}`,
+                          entryId: e.id,
+                        },
+                      },
+                    });
+                  }}
+                >
+                  + {tV08(lang, "quickPin")}
+                </button>
+                {pickerTarget?.anchorId === `entry-${e.id}` && (
+                  <BoardPickerPopover
+                    boards={boards}
+                    lastUsedBoardId={loadPersistedSettings().activeCaseBoardId ?? undefined}
+                    itemCanonicalKey={pickerTarget.item.sourceRef?.canonicalKey}
+                    onSelectBoard={(id) => commitPinToBoard(pickerTarget.item, id)}
+                    onCreateBoard={(title) => commitPinToBoard(pickerTarget.item, null, title)}
+                    onClose={() => setPickerTarget(null)}
+                  />
+                )}
+              </div>
             );
           })}
         </div>
@@ -407,6 +488,20 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
         </button>
       )}
       </>)}
+      {toast && (
+        <ActionToast
+          message={toast.message}
+          onOpenBoard={() => navigate(`#/case/${encodeURIComponent(toast.boardId)}`)}
+          onChangeBoard={() => setPickerTarget({ anchorId: "toast-change", item: toast.item })}
+          onUndo={() => {
+            saveCaseBoards(toast.prevBoards);
+            setBoards(toast.prevBoards);
+            setAyahStatus("Undid Quick Pin.");
+            setToast(null);
+          }}
+          onDismiss={() => setToast(null)}
+        />
+      )}
     </section>
   );
 }
