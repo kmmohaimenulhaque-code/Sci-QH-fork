@@ -111,7 +111,11 @@ export function AppSplash({ lang, onDone }: Props) {
         if (ctx) {
           ctx.save();
           ctx.scale(dpr, dpr);
-          ctx.fillStyle = "#0a0a0c";
+          const splashStyles = getComputedStyle(document.documentElement);
+          const splashBg = splashStyles.getPropertyValue("--bg-obsidian").trim() || "#0a0a0c";
+          const splashAccent = splashStyles.getPropertyValue("--gold-brushed").trim() || "#d4af37";
+          const splashText = splashStyles.getPropertyValue("--ivory-primary").trim() || "#f4ece0";
+          ctx.fillStyle = splashBg;
           ctx.fillRect(0, 0, w, h);
 
           const cx = w / 2;
@@ -213,7 +217,7 @@ export function AppSplash({ lang, onDone }: Props) {
           height="36"
           viewBox="0 0 24 24"
           fill="none"
-          stroke="#d4af37"
+          stroke="currentColor"
           strokeWidth="1.8"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -222,7 +226,7 @@ export function AppSplash({ lang, onDone }: Props) {
           <circle cx="12" cy="5" r="2.2" />
           <circle cx="5.5" cy="15.5" r="2.2" />
           <circle cx="18.5" cy="15.5" r="2.2" />
-          <circle cx="12" cy="12" r="2.4" fill="#d4af37" stroke="none" />
+          <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" />
           <line x1="12" y1="7.2" x2="12" y2="9.6" />
           <line x1="7.4" y1="14.4" x2="10" y2="12.9" />
           <line x1="16.6" y1="14.4" x2="14" y2="12.9" />

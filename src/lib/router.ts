@@ -30,6 +30,10 @@ export type Route =
   | { name: "keepsake" }
   | { name: "pioneers"; id?: string }
   | { name: "map"; focus?: string }
+  | { name: "cases" }
+  | { name: "case"; caseId: string; view?: "board" | "map" | "list"; pinId?: string }
+  | { name: "books"; bookId?: string; kitabSlug?: string }
+  | { name: "hadith"; bookId: string; number: string }
   | { name: "share"; scope: "card" | "topic" | "subcategory" | "science" | "collection"; ids: string[] }
   | { name: "not-found"; path: string };
 
@@ -88,6 +92,22 @@ export function parseHash(hash: string): Route {
   if (seg[0] === "keepsake") return { name: "keepsake" };
   if (seg[0] === "pioneers") return { name: "pioneers", id: seg[1] };
   if (seg[0] === "map") return { name: "map", focus: query.get("focus") ?? undefined };
+  if (seg[0] === "cases") return { name: "cases" };
+  if (seg[0] === "case" && seg.length === 2) {
+    const v = query.get("view");
+    return {
+      name: "case",
+      caseId: seg[1],
+      view: v === "map" || v === "list" ? v : "board",
+      pinId: query.get("pin") ?? undefined,
+    };
+  }
+  if (seg[0] === "books") {
+    return { name: "books", bookId: seg[1], kitabSlug: seg[2] };
+  }
+  if (seg[0] === "hadith" && seg.length === 3) {
+    return { name: "hadith", bookId: seg[1], number: seg[2] };
+  }
   if (seg[0] === "share") {
     if (seg[1] === "card" && seg.length === 3) return { name: "share", scope: "card", ids: [seg[2]] };
     if (seg[1] === "science" && seg.length === 3) return { name: "share", scope: "science", ids: [seg[2]] };
@@ -130,6 +150,12 @@ export const href = {
   keepsake: "#/keepsake",
   pioneers: (id?: string) => (id ? `#/pioneers/${encodeURIComponent(id)}` : "#/pioneers"),
   map: (focus?: string) => (focus ? `#/map?focus=${encodeURIComponent(focus)}` : "#/map"),
+  cases: "#/cases",
+  caseBoard: (caseId: string, view: "board" | "map" | "list" = "board") =>
+    view === "board" ? `#/case/${encodeURIComponent(caseId)}` : `#/case/${encodeURIComponent(caseId)}?view=${view}`,
+  books: (bookId?: string, kitabSlug?: string) =>
+    bookId ? (kitabSlug ? `#/books/${bookId}/${kitabSlug}` : `#/books/${bookId}`) : "#/books",
+  hadith: (bookId: string, number: string) => `#/hadith/${encodeURIComponent(bookId)}/${encodeURIComponent(number)}`,
   shareCard: (id: string) => `#/share/card/${encodeURIComponent(id)}`,
   shareTopic: (s: string, sub: string, t: string) => `#/share/topic/${s}/${sub}/${t}`,
   shareSubcategory: (s: string, sub: string) => `#/share/subcategory/${s}/${sub}`,

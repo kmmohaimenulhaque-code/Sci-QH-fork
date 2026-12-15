@@ -1,107 +1,106 @@
-/* Ayat & Science service worker: offline-first app shell + runtime cache.
-   Quran text is never cached here — it lives in IndexedDB via Content Sync.
-   v0.5.6: bumped cache names to purge stale v1 iOS/browser caches, and switched
-   /packs/* and /data/* to network-first (rejecting HTML-instead-of-JSON). */
-const SHELL_CACHE = "sci-qh-shell-v2-0.5.6";
-const RUNTIME_CACHE = "sci-qh-runtime-v2-0.5.6";
+/* Ayat & Science (Sci-QH) service worker v0.8.1:
+   - Manifests: network-first with 2.5s timeout race so subway/lie-fi never hangs.
+   - Versioned packs & shards: cache-first for instant offline performance.
+   - Rejects HTML-instead-of-JSON (looksLikeHtml) before cache.put().
+   - Quran text is never cached here — it lives in IndexedDB via Content Sync. */
+const SHELL_CACHE = "sci-qh-shell-v2-0.8.1";
+const RUNTIME_CACHE = "sci-qh-runtime-v2-0.8.1";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
+
+function looksLikeHtmlStart(text) {
+  const s = (text || "").trimStart().slice(0, 64).toLowerCase();
+  return s.startsWith("<!doctype") || s.startsWith("<html") || s.startsWith("<head") || s.startsWith("<body");
+}
+
+async function safeCachePut(cacheName, req, res) {
+  if (!res || !res.ok) return res;
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("text/html")) return res;
+  try {
+    const clone = res.clone();
+    const head = await clone.text();
+    if (looksLikeHtmlStart(head)) return res;
+    const cache = await caches.open(cacheName);
+    await cache.put(req, res.clone());
+  } catch {
+    /* ignore quota or clone errors */
+  }
+  return res;
+}
+
+async function fetchWithTimeout(req, ms) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    return await fetch(req, ctrl ? { signal: ctrl.signal } : undefined);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting())
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()),
   );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys.filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE).map((k) => caches.delete(k))
-      ))
-      .then(() => self.clients.claim())
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys.filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE).map((k) => caches.delete(k)),
+        ),
+      )
+      .then(() => self.clients.claim()),
   );
 });
 
 self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== "GET") return;
-  // API (Quran Content Sync proxy) is network-only; verses cache in IndexedDB.
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
-  // Navigations: network first, fall back to the cached shell offline.
-  if (event.request.mode === "navigate") {
+  // Manifests: network-first with 2.5s timeout -> cached fallback
+  if (url.pathname.endsWith("manifest.json") || url.pathname.endsWith("latest.json")) {
     event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put("/index.html", copy));
-          return res;
-        })
-        .catch(() => caches.match("/index.html"))
+      fetchWithTimeout(req, 2500)
+        .then((res) => safeCachePut(RUNTIME_CACHE, req, res))
+        .catch(() => caches.match(req)),
     );
     return;
   }
 
-  // Corpus packs & neural shards: network-first so fresh manifests/packs win after deploy,
-  // never caching HTML fallback pages as JSON, with offline cache fallback.
-  if (url.origin === self.location.origin && (url.pathname.startsWith("/packs/") || url.pathname.startsWith("/data/"))) {
+  // Versioned/static packs, data, locales: cache-first -> network + HTML guard
+  if (
+    url.pathname.startsWith("/packs/") ||
+    url.pathname.startsWith("/data/") ||
+    url.pathname.startsWith("/locales/")
+  ) {
     event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          const ct = (res.headers.get("content-type") || "").toLowerCase();
-          if (res.ok && !ct.includes("text/html")) {
-            const copy = res.clone();
-            caches.open(RUNTIME_CACHE).then((cache) => cache.put(event.request, copy));
-          }
-          return res;
-        })
-        .catch(() => caches.match(event.request))
-    );
-    return;
-  }
-
-  // Same-origin hashed JS/CSS assets: cache first, then network + store.
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(event.request).then((cached) => {
+      caches.match(req).then((cached) => {
         if (cached) return cached;
-        return fetch(event.request).then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(RUNTIME_CACHE).then((cache) => cache.put(event.request, copy));
-          }
-          return res;
-        });
-      })
+        return fetch(req).then((res) => safeCachePut(RUNTIME_CACHE, req, res));
+      }),
     );
     return;
   }
 
-  // Cross-origin (Google Fonts progressive enhancement): stale-while-revalidate.
+  // App shell: stale-while-revalidate
   event.respondWith(
-    caches.open(RUNTIME_CACHE).then(async (cache) => {
-      const cached = await cache.match(event.request);
-      const network = fetch(event.request)
-        .then((res) => { if (res.ok || res.type === "opaque") cache.put(event.request, res.clone()); return res; })
+    caches.match(req).then((cached) => {
+      const net = fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            caches.open(SHELL_CACHE).then((c) => c.put(req, res.clone())).catch(() => {});
+          }
+          return res;
+        })
         .catch(() => cached);
-      return cached || network;
-    })
-  );
-});
-
-// Anchor notifications deep-link to their card.
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || "#/";
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-      for (const client of clients) {
-        if ("focus" in client) {
-          client.navigate("/" + url).catch(() => undefined);
-          return client.focus();
-        }
-      }
-      return self.clients.openWindow("/" + url);
-    })
+      return cached || net;
+    }),
   );
 });

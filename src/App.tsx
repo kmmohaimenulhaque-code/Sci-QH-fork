@@ -1,3 +1,7 @@
+import { CaseBoardView } from "./components/CaseBoardView";
+import { BooksView } from "./components/BooksView";
+import { exitSafeModeSession, markBootStarted, readFeatureFlags, resetBootFailCount } from "./lib/feature-flags";
+import { tV08 } from "./lib/i18n-v08";
 import { Suspense, type ReactNode, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { Entry } from "./lib/types";
 import { href, navigate, normalizeEntryIdCandidates, useHashRoute, type Route } from "./lib/router";
@@ -84,6 +88,14 @@ function initialLang(): LangCode {
 
 export default function App() {
   const route = useHashRoute();
+  const [flags, setFlags] = useState(() => {
+    markBootStarted();
+    return readFeatureFlags();
+  });
+  useEffect(() => {
+    const timer = window.setTimeout(() => resetBootFailCount(), 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [settings, setSettings] = useState<Settings>(() => ({
     ...DEFAULT_SETTINGS,
@@ -222,6 +234,14 @@ export default function App() {
 
   return (
     <div className={`app-shell${route.name === "map" ? " app-shell--map" : ""}`}>
+      {flags.safeMode && (
+        <div className="safe-mode-banner" role="alert">
+          <span>{tV08(lang, "safeModeBanner")}</span>
+          <button type="button" onClick={() => { exitSafeModeSession(); setFlags(readFeatureFlags("")); window.location.hash = "#/"; }}>
+            {tV08(lang, "exitSafeMode")}
+          </button>
+        </div>
+      )}
       {showSplash && <AppSplash lang={lang} onDone={() => setShowSplash(false)} />}
       <header className="topbar">
         <a className="brand" href={href.home}>
@@ -241,6 +261,8 @@ export default function App() {
           ))}
         </nav>
         <a className={`chip neural-pill-link${route.name === "map" ? " is-active" : ""}`} href={href.map()} aria-label={t(lang, "neuralMapTitle")}><NeuralNetworkMark size={16} /><span>{t(lang, "neuralMapTitle")}</span></a>
+        {flags.caseBoard && <a className={`chip${route.name === "cases" || route.name === "case" ? " is-active" : ""}`} href={href.cases}>{tV08(lang, "navCaseBoard")}</a>}
+        {flags.hadithEverywhere && <a className={`chip${route.name === "books" || route.name === "hadith" ? " is-active" : ""}`} href={href.books()}>{tV08(lang, "navBooks")}</a>}
         <a className="icon-btn topbar-gear" href={href.settings} aria-label={t(lang, "navSettings")}>
           <UiIcon name="gear" size={22} />
         </a>
@@ -644,6 +666,22 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
         </Suspense>
       );
 
+    case "cases":
+      return readFeatureFlags().caseBoard ? <CaseBoardView lang={lang} /> : <p>Case Board disabled by feature flag.</p>;
+    case "case":
+      return readFeatureFlags().caseBoard ? (
+        <CaseBoardView lang={lang} caseId={route.caseId} initialView={route.view} focusPinId={route.pinId} />
+      ) : (
+        <p>Case Board disabled by feature flag.</p>
+      );
+    case "books":
+      return readFeatureFlags().hadithEverywhere ? <BooksView lang={lang} initialBookId={route.bookId} /> : <p>Books disabled by feature flag.</p>;
+    case "hadith":
+      return readFeatureFlags().hadithEverywhere ? (
+        <BooksView lang={lang} initialBookId={route.bookId} initialNumber={route.number} />
+      ) : (
+        <p>Hadith view disabled by feature flag.</p>
+      );
     case "map":
       return (
         <Suspense fallback={<div className="panel">{t(lang, "loading")}</div>}>

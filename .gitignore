@@ -39,3 +39,5 @@ keystore.properties
 src-tauri/icons/*.png
 src-tauri/icons/*.ico
 src-tauri/icons/*.icns
+.vercel
+.env*

@@ -52,7 +52,7 @@ function jsonResponse(bytes: Uint8Array, status = 200, contentType = "applicatio
   return new Response(new TextDecoder().decode(bytes), { status, headers: { "content-type": contentType } });
 }
 
-describe("v0.5.6 live Not-found defence-in-depth", () => {
+describe("v0.8.0 live Not-found defence-in-depth", () => {
   it("resolves slow pack fetch cleanly without flashing not-found", async () => {
     const { packBytes, manifestBytes } = await makeMockPackFixture();
     let releasePack!: () => void;
@@ -180,8 +180,8 @@ describe("v0.5.6 live Not-found defence-in-depth", () => {
 
   it("verifies sw.js cache bump, vercel.json rewrite exclusions, and App.tsx entry/share lazy resolution", () => {
     const sw = readFileSync(resolve(ROOT, "public/sw.js"), "utf8");
-    expect(sw).toContain("sci-qh-shell-v2-0.5.6");
-    expect(sw).toContain("sci-qh-runtime-v2-0.5.6");
+    expect(sw).toContain("sci-qh-shell-v2-0.8.1");
+    expect(sw).toContain("sci-qh-runtime-v2-0.8.1");
     expect(sw).toContain('url.pathname.startsWith("/packs/")');
 
     const vercel = readFileSync(resolve(ROOT, "vercel.json"), "utf8");

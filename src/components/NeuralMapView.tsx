@@ -9,6 +9,20 @@ import { useLocaleContent } from "../lib/locale-content";
 import { usePioneerLocale } from "../lib/pioneers";
 import { loadKeepsakeItems } from "../lib/keepsake";
 import { tonightThreePicks } from "../lib/engage";
+import { tV08 } from "../lib/i18n-v08";
+import {
+  buildRoot40kAtlas,
+  expandRadialBranch,
+  boardToAtlasGraph,
+  probeGpuFullRenderCapability,
+  MAX_ACTIVE_ATLAS_NODES,
+  GPU_WATCHDOG_MIN_FPS,
+  type AtlasNode,
+  type AtlasEdge,
+} from "../lib/neural-40k";
+import { addPinsWithDedupe, loadCaseBoards, saveCaseBoards, type CaseBoard, type HadithGrade } from "../lib/case-board";
+import { STARTER_TEMPLATES } from "../lib/case-templates";
+import { loadPersistedSettings, updatePersistedSettings } from "../lib/persistence";
 import {
   MAX_PINS,
   applyNeuralImport,
@@ -181,10 +195,187 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     [entries, lang, locale, pioneerLocale, keepsakeIds, pinnedSet, userState],
   );
 
-  const graph = useMemo(
-    () => (fullCorpusOn && extendedShards.length > 0 ? mergeExtendedShardsIntoGraph(baseGraph, extendedShards) : baseGraph),
-    [baseGraph, fullCorpusOn, extendedShards],
-  );
+  const initialPersisted = useMemo(() => loadPersistedSettings(), []);
+  const [pipeline40kMode, setPipeline40kMode] = useState<boolean>(() => Boolean(initialPersisted.map.pipeline40kMode));
+  const [myConnectionsOverlay, setMyConnectionsOverlay] = useState<boolean>(() => Boolean(initialPersisted.map.myConnectionsOverlay));
+  const [fullRenderGpu, setFullRenderGpu] = useState<boolean>(() => Boolean(initialPersisted.map.fullRenderGpu));
+  const [gpuStatusMsg, setGpuStatusMsg] = useState<string>("");
+  const [selectedBoardForMap, setSelectedBoardForMap] = useState<string | null>(() => initialPersisted.map.selectedBoardForMap ?? null);
+  const [caseBoards, setCaseBoards] = useState<CaseBoard[]>(() => loadCaseBoards(STARTER_TEMPLATES.map((tpl) => tpl.build())));
+  const [targetBoardId, setTargetBoardId] = useState<string>(() => initialPersisted.activeCaseBoardId || caseBoards[0]?.id || "");
+  const [casePinNotice, setCasePinNotice] = useState<string>("");
+  const [atlasState, setAtlasState] = useState<{ nodes: AtlasNode[]; edges: AtlasEdge[] }>(() => buildRoot40kAtlas());
+
+  useEffect(() => {
+    updatePersistedSettings({
+      map: {
+        ...loadPersistedSettings().map,
+        pipeline40kMode,
+        myConnectionsOverlay,
+        fullRenderGpu,
+        selectedBoardForMap,
+        focusId: selectedId ?? null,
+        zoom: camera.zoom,
+      },
+    });
+  }, [pipeline40kMode, myConnectionsOverlay, fullRenderGpu, selectedBoardForMap]);
+
+  const toggleFullRenderGpu = useCallback(() => {
+    if (fullRenderGpu) {
+      setFullRenderGpu(false);
+      setGpuStatusMsg("Safe hierarchical mode active.");
+      return;
+    }
+    const probe = probeGpuFullRenderCapability();
+    if (!probe.capable) {
+      setFullRenderGpu(false);
+      setGpuStatusMsg(`GPU fallback: ${probe.reason}`);
+      return;
+    }
+    setFullRenderGpu(true);
+    setGpuStatusMsg(`GPU Full Render active (${probe.backend}, watchdog >= ${GPU_WATCHDOG_MIN_FPS} fps).`);
+  }, [fullRenderGpu]);
+
+  const handleExpand40kNode = useCallback((nodeId: string) => {
+    const parent = atlasState.nodes.find((n) => n.id === nodeId);
+    if (!parent) return;
+    const nextTierMap: Record<AtlasNode["tier"], AtlasNode["tier"]> = {
+      root: "surah",
+      surah: "ayah",
+      ayah: "book",
+      book: "kitab",
+      kitab: "bab",
+      bab: "hadith",
+      hadith: "hadith",
+      "user-pin": "user-pin",
+    };
+    const nextTier = nextTierMap[parent.tier];
+    const children = Array.from({ length: 6 }, (_, i) => ({
+      id: `${parent.id}:${nextTier}:${i + 1}`,
+      label: `${nextTier.toUpperCase()} ${i + 1} (${parent.label.slice(0, 18)})`,
+      tier: nextTier,
+      linkKind: (i % 2 === 0 ? "fact" : "suggested") as "fact" | "suggested",
+    }));
+    setAtlasState((prev) => {
+      const res = expandRadialBranch(parent, children, prev.nodes);
+      return { nodes: res.nodes, edges: [...prev.edges, ...res.edges].slice(-800) };
+    });
+  }, [atlasState.nodes]);
+
+  const addSelectedNodeToCaseBoard = useCallback((node: NeuralNode) => {
+    const chosenId = targetBoardId || caseBoards[0]?.id;
+    let updatedBoards = caseBoards;
+    if (!chosenId || chosenId === "__new__") {
+      const newBoard: CaseBoard = {
+        ...STARTER_TEMPLATES[0].build(),
+        id: `case-${Date.now()}`,
+        title: `${node.label.slice(0, 32)} Study`,
+        pins: [],
+        wires: [],
+        frames: [],
+        updatedAt: new Date().toISOString(),
+      };
+      updatedBoards = [...caseBoards, newBoard];
+      const added = addPinsWithDedupe(newBoard, [{
+        kind: node.entryType === "hadith" ? "hadith" : node.kind === "entry" ? "ayah" : "personal-note",
+        title: node.label,
+        subtitle: node.subLabel,
+        body: node.subLabel || node.label,
+        grade: node.grade as HadithGrade | undefined,
+        gradedBy: node.gradedBy,
+        sourceRef: {
+          kind: node.entryType === "hadith" ? "hadith" : "ayah",
+          canonicalKey: node.id,
+          grade: node.grade as HadithGrade | undefined,
+          gradedBy: node.gradedBy,
+        },
+        externalUrl: `#/neural?focus=${encodeURIComponent(node.id)}`,
+      }]);
+      updatedBoards = updatedBoards.map((b) => (b.id === newBoard.id ? added.board : b));
+      setTargetBoardId(newBoard.id);
+    } else {
+      updatedBoards = caseBoards.map((b) => {
+        if (b.id !== chosenId) return b;
+        return addPinsWithDedupe(b, [{
+          kind: node.entryType === "hadith" ? "hadith" : node.kind === "entry" ? "ayah" : "personal-note",
+          title: node.label,
+          subtitle: node.subLabel,
+          body: node.subLabel || node.label,
+          grade: node.grade as HadithGrade | undefined,
+          gradedBy: node.gradedBy,
+          sourceRef: {
+            kind: node.entryType === "hadith" ? "hadith" : "ayah",
+            canonicalKey: node.id,
+            grade: node.grade as HadithGrade | undefined,
+            gradedBy: node.gradedBy,
+          },
+          externalUrl: `#/neural?focus=${encodeURIComponent(node.id)}`,
+        }]).board;
+      });
+    }
+    setCaseBoards(updatedBoards);
+    saveCaseBoards(updatedBoards);
+    setCasePinNotice(`Pinned "${node.label}" to Case Board.`);
+  }, [caseBoards, targetBoardId]);
+
+  const graph = useMemo(() => {
+    let g = fullCorpusOn && extendedShards.length > 0 ? mergeExtendedShardsIntoGraph(baseGraph, extendedShards) : baseGraph;
+    if (!pipeline40kMode && !myConnectionsOverlay && !selectedBoardForMap) return g;
+
+    const nodes = [...g.nodes];
+    const edges = [...g.edges];
+    const nodeMap = new Map(g.nodeMap);
+    const neighbors = new Map(g.neighbors);
+
+    const pushAtlas = (atlasNodes: AtlasNode[], atlasEdges: AtlasEdge[]) => {
+      for (const an of atlasNodes) {
+        if (nodeMap.has(an.id)) continue;
+        const nn: NeuralNode = {
+          id: an.id,
+          rawId: an.id,
+          kind: an.tier === "user-pin" ? "user" : "entry",
+          entryType: an.tier === "hadith" ? "hadith" : undefined,
+          label: an.label,
+          subLabel: an.tier.toUpperCase(),
+          scienceId: "astronomy",
+          x: an.x,
+          y: an.y,
+          z: 0,
+          radius: an.tier === "book" || an.tier === "surah" ? 8 : 5,
+          isPinned: Boolean(an.isUserOverlay),
+          grade: an.grade,
+        };
+        nodes.push(nn);
+        nodeMap.set(nn.id, nn);
+        if (!neighbors.has(nn.id)) neighbors.set(nn.id, new Set());
+      }
+      for (const ae of atlasEdges) {
+        if (!nodeMap.has(ae.from) || !nodeMap.has(ae.to)) continue;
+        edges.push({ id: ae.id, from: ae.from, to: ae.to, kind: ae.kind === "personal" ? "user" : ae.kind === "fact" ? "taxonomy" : "related" });
+        if (!neighbors.has(ae.from)) neighbors.set(ae.from, new Set());
+        if (!neighbors.has(ae.to)) neighbors.set(ae.to, new Set());
+        neighbors.get(ae.from)!.add(ae.to);
+        neighbors.get(ae.to)!.add(ae.from);
+      }
+    };
+
+    if (pipeline40kMode) {
+      pushAtlas(atlasState.nodes.slice(0, MAX_ACTIVE_ATLAS_NODES), atlasState.edges);
+    }
+    if (selectedBoardForMap) {
+      const board = caseBoards.find((b) => b.id === selectedBoardForMap);
+      if (board) {
+        const bg = boardToAtlasGraph(board, true);
+        pushAtlas(bg.nodes, bg.edges);
+      }
+    } else if (myConnectionsOverlay) {
+      for (const board of caseBoards) {
+        const bg = boardToAtlasGraph(board, false);
+        pushAtlas(bg.nodes, bg.edges);
+      }
+    }
+    return { ...g, nodes, edges, nodeMap, neighbors };
+  }, [baseGraph, fullCorpusOn, extendedShards, pipeline40kMode, myConnectionsOverlay, selectedBoardForMap, atlasState, caseBoards]);
 
   const startFullCorpusLoad = useCallback(() => {
     corpusAbortRef.current?.abort();
@@ -780,11 +971,16 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
 
       ctx.restore();
       const dt = performance.now() - t0;
-      if (dt > 24) {
+      const frameBudgetMs = fullRenderGpu ? 1000 / GPU_WATCHDOG_MIN_FPS : 24;
+      if (dt > frameBudgetMs) {
         slowFramesRef.current++;
         if (slowFramesRef.current >= 3) {
           slowFramesRef.current = 0;
           setDegradeLevel((lvl) => (lvl < 2 ? ((lvl + 1) as 0 | 1 | 2) : lvl));
+          if (fullRenderGpu) {
+            setFullRenderGpu(false);
+            setGpuStatusMsg(`GPU watchdog (<${GPU_WATCHDOG_MIN_FPS} fps): fell back to safe hierarchical mode.`);
+          }
         }
       } else {
         slowFramesRef.current = 0;
@@ -1455,6 +1651,47 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
                 </div>
               </div>
 
+              {/* 4b. 40K Pipeline, My Connections Overlay, GPU Full Render & Board-to-Map */}
+              <div className="neural-drawer__row" role="group" aria-label="40K Atlas & Case Connections">
+                <div className="tonight-deck__actions">
+                  <button
+                    type="button"
+                    className={`chip neural-target-btn${pipeline40kMode ? " is-active" : ""}`}
+                    aria-pressed={pipeline40kMode}
+                    onClick={() => setPipeline40kMode((v) => !v)}
+                  >
+                    40K Pipeline ({atlasState.nodes.length}/{MAX_ACTIVE_ATLAS_NODES})
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip neural-target-btn${myConnectionsOverlay ? " is-active" : ""}`}
+                    aria-pressed={myConnectionsOverlay}
+                    onClick={() => setMyConnectionsOverlay((v) => !v)}
+                  >
+                    {tV08(lang, "myConnectionsOverlay")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip neural-target-btn${fullRenderGpu ? " is-active" : ""}`}
+                    aria-pressed={fullRenderGpu}
+                    onClick={toggleFullRenderGpu}
+                  >
+                    {tV08(lang, "fullRenderGpu")}
+                  </button>
+                  <select
+                    aria-label={tV08(lang, "boardToMap")}
+                    value={selectedBoardForMap ?? ""}
+                    onChange={(e) => setSelectedBoardForMap(e.target.value || null)}
+                  >
+                    <option value="">{tV08(lang, "boardToMap")}: Off</option>
+                    {caseBoards.map((b) => (
+                      <option key={b.id} value={b.id}>{b.title} ({b.pins.length})</option>
+                    ))}
+                  </select>
+                </div>
+                {gpuStatusMsg && <p className="muted" role="status" style={{ margin: "4px 0 0", fontSize: "0.78rem" }}>{gpuStatusMsg}</p>}
+              </div>
+
               {/* 5. Load Full Corpus (3,607) */}
               <div className="neural-drawer__row">
                 <button
@@ -1640,7 +1877,38 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
                 >
                   {pinnedSet.has(selectedNode.id) ? t(lang, "neuralMapUnpin") : t(lang, "neuralMapPin")}
                 </button>
+                {pipeline40kMode && atlasState.nodes.some((a) => a.id === selectedNode.id) && (
+                  <button
+                    type="button"
+                    className="chip neural-target-btn is-active"
+                    onClick={() => handleExpand40kNode(selectedNode.id)}
+                  >
+                    Expand 40K Branch
+                  </button>
+                )}
+                <select
+                  aria-label="Target Case Board"
+                  value={targetBoardId}
+                  onChange={(e) => setTargetBoardId(e.target.value)}
+                >
+                  {caseBoards.map((b) => (
+                    <option key={b.id} value={b.id}>{b.title}</option>
+                  ))}
+                  <option value="__new__">+ New Case Board</option>
+                </select>
+                <button
+                  type="button"
+                  className="chip neural-target-btn is-active"
+                  onClick={() => addSelectedNodeToCaseBoard(selectedNode)}
+                >
+                  + Add to Case Board
+                </button>
               </div>
+              {casePinNotice && (
+                <p className="muted" role="status" style={{ margin: "6px 0 0", fontSize: "0.78rem" }}>
+                  {casePinNotice} <a href={`#/case/${encodeURIComponent(targetBoardId || caseBoards[0]?.id || "")}`}>Open Case</a>
+                </p>
+              )}
             </aside>
           )}
 

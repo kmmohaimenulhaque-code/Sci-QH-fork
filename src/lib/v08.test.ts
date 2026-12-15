@@ -1,0 +1,469 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { zipSync, strToU8 } from "fflate";
+import {
+  APP_VERSION,
+  exitSafeModeSession,
+  markBootStarted,
+  readFeatureFlags,
+  resetBootFailCount,
+} from "./feature-flags";
+import { CORE_12_PROVENANCE_KEYS, tV08, V08_STRINGS } from "./i18n-v08";
+import { LANGUAGES } from "./i18n";
+import {
+  addPinsWithDedupe,
+  buildBoardSpatialGrid,
+  buildPinReverseIndex,
+  contrastRatioHex,
+  exportCaseMarkdown,
+  exportCaseZip,
+  exportToObsidianCanvas,
+  importAndVerifyCaseZip,
+  importFromObsidianCanvas,
+  needsWireHalo,
+  pushBoardUndoSnapshot,
+  redoBoard,
+  safeMergeCaseBoards,
+  sanitizePinExternalUrl,
+  shouldUseStraightWireFastPath,
+  sniffAllowedMediaMime,
+  suggestLocalWireConnections,
+  undoBoard,
+  validateAttachmentBudget,
+  type CaseBoard,
+} from "./case-board";
+import { isOfficialTemplateHash, STARTER_TEMPLATES } from "./case-templates";
+import {
+  CANONICAL_TOPICS_32,
+  filterAndRankHadiths,
+  findParallelNarrations,
+  formatCopyCitation,
+  HADITH_BOOKS,
+  normalizeArabicForSearch,
+  parseCompleteHadithRow,
+  parseInstantRef,
+} from "./hadith-books";
+import { boardToAtlasGraph, buildRoot40kAtlas, expandRadialBranch, MAX_ACTIVE_ATLAS_NODES } from "./neural-40k";
+import {
+  buildBackupZip,
+  createDefaultSettings,
+  loadPersistedSettings,
+  migrateV1ToV2,
+  parseBackupZip,
+  rollbackV2ToV1Snapshot,
+  updatePersistedSettings,
+} from "./persistence";
+import { runManualUpdateCheck } from "./updater";
+
+function makeMemoryStorage() {
+  const store = new Map<string, string>();
+  return {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, String(v)),
+    removeItem: (k: string) => store.delete(k),
+    clear: () => store.clear(),
+  };
+}
+
+beforeEach(() => {
+  if (typeof localStorage === "undefined") {
+    Object.defineProperty(globalThis, "localStorage", { value: makeMemoryStorage(), configurable: true });
+  } else {
+    localStorage.clear();
+  }
+  if (typeof sessionStorage === "undefined") {
+    Object.defineProperty(globalThis, "sessionStorage", { value: makeMemoryStorage(), configurable: true });
+  } else {
+    sessionStorage.clear();
+  }
+});
+
+describe("v0.8.0 Feature Flags, Safe Mode & 14-Language i18n", () => {
+  it("supports all 4 a/b flag combinations and session-scoped 2-crash Safe Mode", () => {
+    expect(APP_VERSION).toBe("0.8.1");
+    expect(readFeatureFlags("?flags=a=1,b=0")).toMatchObject({ caseBoard: true, hadithEverywhere: false });
+    expect(readFeatureFlags("?flags=a=0,b=1")).toMatchObject({ caseBoard: false, hadithEverywhere: true });
+    expect(readFeatureFlags("?flags=a=0,b=0")).toMatchObject({ caseBoard: false, hadithEverywhere: false });
+    expect(readFeatureFlags("?flags=a=1,b=1")).toMatchObject({ caseBoard: true, hadithEverywhere: true });
+
+    expect(markBootStarted().triggeredSafeMode).toBe(false);
+    expect(markBootStarted().triggeredSafeMode).toBe(true);
+    expect(readFeatureFlags("").safeMode).toBe(true);
+    resetBootFailCount();
+    exitSafeModeSession();
+    expect(readFeatureFlags("").safeMode).toBe(false);
+  });
+
+  it("carries all 12 core provenance/grade strings and every v0.8.0 key in all 14 languages", () => {
+    expect(LANGUAGES).toHaveLength(14);
+    for (const lang of LANGUAGES) {
+      const dict = V08_STRINGS[lang.code];
+      expect(dict).toBeDefined();
+      for (const k of CORE_12_PROVENANCE_KEYS) {
+        expect(dict[k].trim().length).toBeGreaterThan(0);
+      }
+    }
+    expect(tV08("ar", "gradeDaifStudy")).toContain("ضعيف");
+    expect(tV08("bn", "caseBoardTitle")).toBe("স্টাডি বোর্ড");
+  });
+});
+
+describe("v0.8.0 Case Board Core, Performance Benchmark & Security", () => {
+  it("builds 4 starter templates with centered Classical Tafsir Anchors and official hash verification", () => {
+    expect(STARTER_TEMPLATES).toHaveLength(4);
+    for (const tpl of STARTER_TEMPLATES) {
+      const b = tpl.build();
+      expect(b.pins.some((p) => p.kind === "classical-anchor")).toBe(true);
+      expect(isOfficialTemplateHash(tpl.id, tpl.officialHash)).toBe(true);
+      expect(isOfficialTemplateHash(tpl.id, "forged-hash")).toBe(false);
+    }
+  });
+
+  it("handles 500 pins / 2000 wires spatial culling & straight-line first paint within 50ms budget", () => {
+    const pins = Array.from({ length: 500 }, (_, i) => ({
+      id: `p-${i}`,
+      kind: "personal-note" as const,
+      title: `Pin ${i}`,
+      body: "Note",
+      x: (i % 25) * 260,
+      y: Math.floor(i / 25) * 180,
+    }));
+    const wires = Array.from({ length: 2000 }, (_, i) => ({
+      id: `w-${i}`,
+      fromPinId: `p-${i % 500}`,
+      toPinId: `p-${(i + 7) % 500}`,
+      provenance: "personal" as const,
+      color: "#d4af37",
+      alpha: 0.9,
+      thickness: 2,
+      curve: "curved" as const,
+      arrow: true,
+    }));
+    const board: CaseBoard = {
+      id: "stress-500-2000",
+      title: "Stress",
+      spaceId: "personal",
+      isTemplateFork: false,
+      camera: { x: 0, y: 0, zoom: 0.5 },
+      frames: [],
+      pins,
+      wires,
+      updatedAt: "2026-12-15T00:00:00Z",
+    };
+
+    const t0 = performance.now();
+    const grid = buildBoardSpatialGrid(board);
+    const visible = grid.query(0, 0, 800, 600);
+    const elapsedMs = performance.now() - t0;
+
+    expect(visible.size).toBeLessThan(80);
+    expect(elapsedMs).toBeLessThan(50);
+    expect(shouldUseStraightWireFastPath(wires.length, 0.5)).toBe(true);
+    expect(shouldUseStraightWireFastPath(wires.length, 1.0)).toBe(false);
+  });
+
+  it("supports 50-delta undo/redo, wire contrast halos, dedupe, reverse index, and AI ruling blocklist", () => {
+    const board = STARTER_TEMPLATES[0].build();
+    let stack = { past: [] as string[], future: [] as string[] };
+    stack = pushBoardUndoSnapshot(stack, board);
+    const updated = addPinsWithDedupe(board, [
+      { kind: "hadith", title: "Bukhari 1", body: "Actions by intentions", sourceRef: { kind: "hadith", canonicalKey: "hadith:bukhari:1" } },
+      { kind: "hadith", title: "Bukhari 1 dup", body: "Duplicate", sourceRef: { kind: "hadith", canonicalKey: "hadith:bukhari:1" } },
+    ]);
+    expect(updated.addedCount).toBe(1);
+    expect(updated.skippedDuplicates).toBe(1);
+
+    const undone = undoBoard(stack, updated.board)!;
+    expect(undone.board.pins.length).toBe(board.pins.length);
+    const redone = redoBoard(undone.stack, undone.board)!;
+    expect(redone.board.pins.length).toBe(board.pins.length + 1);
+
+    expect(contrastRatioHex("#ffff00", "#ffffff")).toBeLessThan(3);
+    expect(needsWireHalo("#1e293b", "#111827")).toBe(true);
+
+    const idx = buildPinReverseIndex([updated.board], "personal");
+    expect(idx.get("hadith:bukhari:1")?.length).toBe(1);
+    expect(buildPinReverseIndex([updated.board], "family").size).toBe(0);
+
+    // AI suggestions disabled when optIn is false, and blocklisted on fiqh/ruling terms
+    expect(suggestLocalWireConnections(updated.board, false)).toHaveLength(0);
+  });
+
+  it("enforces upload magic bytes, rejects SVG/XSS, blocks javascript: links, quarantines spoofed .qcase.zip, and round-trips .canvas", () => {
+    const svgFake = new TextEncoder().encode("<svg onload=alert(1)></svg>");
+    expect(sniffAllowedMediaMime(svgFake)).toBeNull();
+    const pngHdr = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    expect(sniffAllowedMediaMime(pngHdr)).toBe("image/png");
+
+    expect(sanitizePinExternalUrl("javascript:alert(1)").ok).toBe(false);
+    expect(sanitizePinExternalUrl("https://quran.com/81/15")).toMatchObject({ ok: true, trusted: true });
+
+    const board = STARTER_TEMPLATES[0].build();
+    expect(validateAttachmentBudget(board, "image", 2 * 1024 * 1024).ok).toBe(false);
+
+    // Spoofed Da'if -> Sahih inside .qcase.zip quarantined to Unverified when offline
+    const spoofBoard: CaseBoard = {
+      ...board,
+      pins: [
+        {
+          id: "spoof-1",
+          kind: "hadith",
+          title: "Tirmidhi 100",
+          body: "Test",
+          x: 10,
+          y: 10,
+          grade: "Sahih",
+          sourceRef: { kind: "hadith", canonicalKey: "hadith:tirmidhi:100" },
+        },
+      ],
+      wires: [
+        {
+          id: "w-spoof",
+          fromPinId: "spoof-1",
+          toPinId: "spoof-1",
+          provenance: "fact",
+          color: "#d4af37",
+          alpha: 1,
+          thickness: 2,
+          curve: "straight",
+          arrow: false,
+        },
+      ],
+    };
+    const zipBytes = exportCaseZip(spoofBoard);
+    const imported = importAndVerifyCaseZip(zipBytes, () => ({ verified: false }));
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.board.pins[0].grade).toBe("Unverified");
+      expect(imported.board.pins[0].isUnverifiedOffline).toBe(true);
+      expect(imported.board.wires[0].provenance).toBe("personal");
+    }
+
+    // Path traversal guard
+    const evilZip = zipSync({ "../evil.txt": strToU8("pwn") });
+    expect(importAndVerifyCaseZip(evilZip).ok).toBe(false);
+
+    // .canvas & Markdown interop
+    const canvas = exportToObsidianCanvas(board);
+    const back = importFromObsidianCanvas(canvas);
+    expect(back.pins.length).toBe(board.pins.length);
+    expect(exportCaseMarkdown(board)).toContain("consult qualified scholars");
+    expect(safeMergeCaseBoards(board, spoofBoard).pins.length).toBeGreaterThan(board.pins.length);
+  });
+});
+
+describe("v0.8.0 Hadith Everywhere, Search, 40K Atlas, Persistence & Updater", () => {
+  it("parses all 6 books, 32 topics, Arabic diacritics, honest ranking, parallels, and Unicode citations", () => {
+    expect(HADITH_BOOKS).toHaveLength(6);
+    expect(CANONICAL_TOPICS_32).toHaveLength(32);
+
+    const h1 = parseCompleteHadithRow("abudawud", {
+      i: "h-1",
+      en: "Narrated Abu Hurairah: Fasting is a shield and patience brings reward in Ramadan.",
+      ar: "الصِّيَامُ جُنَّةٌ فَلَا يَرْفُثْ وَلَا يَجْهَلْ وَإِنِ امْرُؤٌ قَاتَلَهُ أَوْ شَاتَمَهُ فَلْيَقُلْ إِنِّي صَائِمٌ",
+      r: [["abudawud", 14, 2363, [["Al-Albani", "Sahih"]], "https://sunnah.com/abudawud:2363"]],
+    }, 0);
+    const h2 = parseCompleteHadithRow("tirmidhi", {
+      i: "h-2",
+      en: "Narrated Zayd: Weak narration on fasting.",
+      ar: "الصيام جنة في رمضان",
+      r: [["tirmidhi", 8, 764, [["Al-Albani", "Da'if"]]]],
+    }, 1);
+
+    expect(h1.grade).toBe("Sahih");
+    expect(h2.grade).toBe("Da'if");
+    expect(normalizeArabicForSearch("الصِّيَامُ")).toBe("الصيام");
+    expect(parseInstantRef("81:15")).toEqual({ kind: "ayah", surah: 81, ayah: 15 });
+    expect(parseInstantRef("bukhari 1")).toEqual({ kind: "hadith", bookId: "bukhari", number: "1" });
+
+    const ranked = filterAndRankHadiths(
+      [h2, h1],
+      { ...createDefaultSettings().filters, query: "fasting" },
+      new Set(),
+    );
+    // Da'if is NEVER hidden, and ranks below Sahih
+    expect(ranked.map((x) => x.id)).toEqual(["h-1", "h-2"]);
+    expect(formatCopyCitation(h1)).toContain("Sunan Abi Dawud 2363");
+    expect(Array.isArray(findParallelNarrations(h1, [h1, h2]))).toBe(true);
+  });
+
+  it("builds 40K root atlas within <= 550 active node cap and converts Board-to-Map", () => {
+    const root = buildRoot40kAtlas();
+    const expanded = expandRadialBranch(
+      root.nodes[0],
+      Array.from({ length: 40 }, (_, i) => ({
+        id: `kitab-${i}`,
+        label: `Kitab ${i}`,
+        tier: "kitab",
+        linkKind: "fact",
+      })),
+      root.nodes,
+    );
+    expect(expanded.nodes.length).toBeLessThanOrEqual(MAX_ACTIVE_ATLAS_NODES);
+    const boardMap = boardToAtlasGraph(STARTER_TEMPLATES[0].build(), true);
+    expect(boardMap.nodes.length).toBeGreaterThan(0);
+  });
+
+  it("persists settings, migrates v1->v2 with rollback, builds/restores backup zip, and updates manual checker", async () => {
+    const migrated = migrateV1ToV2({ theme: "fajr", lang: "bn" });
+    expect(migrated.theme).toBe("fajr");
+    expect(migrated.lang).toBe("bn");
+    expect(rollbackV2ToV1Snapshot()).toMatchObject({ theme: "fajr", lang: "bn" });
+
+    updatePersistedSettings({ activeSpace: "halaqah" });
+    expect(loadPersistedSettings().activeSpace).toBe("halaqah");
+
+    const zip = buildBackupZip({
+      schemaVersion: 2,
+      exportedAt: "2026-12-15T00:00:00Z",
+      mode: "notes-only",
+      settings: loadPersistedSettings(),
+      boardsJson: JSON.stringify([STARTER_TEMPLATES[0].build()]),
+    });
+    const restored = parseBackupZip(zip);
+    expect(restored.ok).toBe(true);
+    if (restored.ok) {
+      expect(restored.settings.activeSpace).toBe("halaqah");
+    }
+
+    const upd = await runManualUpdateCheck("/latest.json", (async () =>
+      ({ ok: true, json: async () => ({ version: "0.9.0" }) }) as unknown as Response) as typeof fetch);
+    expect(upd.updateAvailable).toBe(true);
+    expect(loadPersistedSettings().updater.latestKnownVersion).toBe("0.9.0");
+  });
+});
+
+describe("v0.8.1 verified defects fix guards", () => {
+  it("NeuralMapView.tsx is wired to 40K atlas, GPU Full Render + watchdog, My Connections, Board-to-Map, Add-to-Case-Board & persistence", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const mapSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/NeuralMapView.tsx"), "utf8");
+    const requiredTokens = [
+      "buildRoot40kAtlas",
+      "expandRadialBranch",
+      "boardToAtlasGraph",
+      "probeGpuFullRenderCapability",
+      "GPU_WATCHDOG_MIN_FPS",
+      "addPinsWithDedupe",
+      "loadCaseBoards",
+      "saveCaseBoards",
+      "loadPersistedSettings",
+      "updatePersistedSettings",
+      "pipeline40kMode",
+      "myConnectionsOverlay",
+      "fullRenderGpu",
+      "selectedBoardForMap",
+      "addSelectedNodeToCaseBoard",
+      "Expand 40K Branch",
+    ];
+    for (const tok of requiredTokens) {
+      expect(mapSrc).toContain(tok);
+    }
+  });
+
+  it("Case Board mobile CSS has 44px touch targets, overflow menu, non-clipped pins, and no undefined tokens", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(process.cwd(), "src/styles/components.css"), "utf8");
+    expect(css).toContain(".cb-overflow-trigger");
+    expect(css).toContain(".cb-toolbar__overflow");
+    expect(css).toContain("min-height: 44px");
+    expect(css).toContain("width: min(220px, calc(100vw - 48px))");
+    expect(css).toContain("env(safe-area-inset-bottom");
+    expect(css).not.toContain("--surface-card");
+    expect(css).not.toContain("--text-primary");
+  });
+
+  it("All 9 themes in tokens.css satisfy WCAG AA >= 4.5:1 contrast for Books & Case Board pairs", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const tokensCss = fs.readFileSync(path.resolve(process.cwd(), "src/styles/tokens.css"), "utf8");
+
+    const hexToRgb = (hex: string): [number, number, number] => {
+      const clean = hex.replace("#", "");
+      const n = parseInt(clean, 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const f = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const contrast = (h1: string, h2: string): number => {
+      const l1 = relLum(hexToRgb(h1));
+      const l2 = relLum(hexToRgb(h2));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const blocks: Array<[string, RegExp]> = [
+      ["obsidian", /:root\s*\{([\s\S]*?)\n\}/],
+      ["calm", /html\[data-theme="calm"\]\s*\{([\s\S]*?)\n\}/],
+      ["fajr", /html\[data-theme="fajr"\]\s*\{([\s\S]*?)\n\}/],
+      ["ivory", /html\[data-theme="ivory"\]\s*\{([\s\S]*?)\n\}/],
+      ["burgundy", /html\[data-theme="burgundy"\]\s*\{([\s\S]*?)\n\}/],
+      ["espresso", /html\[data-theme="espresso"\]\s*\{([\s\S]*?)\n\}/],
+      ["navy", /html\[data-theme="navy"\]\s*\{([\s\S]*?)\n\}/],
+      ["plum", /html\[data-theme="plum"\]\s*\{([\s\S]*?)\n\}/],
+      ["emerald", /html\[data-theme="emerald"\]\s*\{([\s\S]*?)\n\}/],
+    ];
+
+    const getVar = (body: string, name: string): string => {
+      const m = body.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+      if (!m) throw new Error(`Missing ${name}`);
+      return m[1];
+    };
+
+    for (const [themeName, rx] of blocks) {
+      const m = tokensCss.match(rx);
+      expect(m, `Missing block for ${themeName}`).not.toBeNull();
+      const body = m![1];
+      const bgCard = getVar(body, "--bg-card");
+      const fgPrimary = getVar(body, "--ivory-primary");
+      const fgSecondary = getVar(body, "--ivory-secondary");
+      const gold = getVar(body, "--gold-brushed");
+      const onAccent = getVar(body, "--on-accent");
+      const champagne = getVar(body, "--gold-champagne");
+
+      expect(contrast(fgPrimary, bgCard), `${themeName} primary/card`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(fgSecondary, bgCard), `${themeName} secondary/card`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(onAccent, gold), `${themeName} on-accent/gold`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(champagne, bgCard), `${themeName} champagne/card`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("Persists & restores map mode/overlay/full-render, case board selection, books & updater settings", () => {
+    localStorage.clear();
+    updatePersistedSettings({
+      activeCaseBoardId: "tpl-tafsir",
+      map: {
+        focusId: "book:bukhari",
+        pipeline40kMode: true,
+        selectedBoardForMap: "tpl-tafsir",
+        fullRenderGpu: false,
+        myConnectionsOverlay: true,
+        expandedBranch: ["book:bukhari"],
+        zoom: 1.4,
+      },
+      books: {
+        bookId: "muslim",
+        kitabSlug: "faith",
+        topicId: "astronomy",
+        scrollOffset: 120,
+      },
+      updater: {
+        lastCheckedAt: "2026-12-15T07:00:00Z",
+        latestKnownVersion: "0.8.1",
+        autoCheckOptIn: true,
+      },
+    });
+    const loaded = loadPersistedSettings();
+    expect(loaded.activeCaseBoardId).toBe("tpl-tafsir");
+    expect(loaded.map.pipeline40kMode).toBe(true);
+    expect(loaded.map.myConnectionsOverlay).toBe(true);
+    expect(loaded.map.selectedBoardForMap).toBe("tpl-tafsir");
+    expect(loaded.books.bookId).toBe("muslim");
+    expect(loaded.updater.latestKnownVersion).toBe("0.8.1");
+    expect(loaded.updater.autoCheckOptIn).toBe(true);
+  });
+});

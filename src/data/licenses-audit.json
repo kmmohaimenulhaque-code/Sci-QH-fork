@@ -1,0 +1,37 @@
+{
+  "phase0AuditDate": "2026-12-15",
+  "targetVersion": "0.8.0",
+  "v056BundleBaseline": {
+    "indexJsRawBytes": 1910184,
+    "indexJsGzipBytes": 534302,
+    "neuralMapViewJsGzipBytes": 18129,
+    "pioneersViewJsGzipBytes": 1973,
+    "indexCssGzipBytes": 9780
+  },
+  "curated515Audit": {
+    "totalEntries": 515,
+    "ayahEntries": 325,
+    "hadithEntries": 190,
+    "strengths": {
+      "direct-mention": 239,
+      "clear-allusion": 85,
+      "reflection": 191
+    },
+    "governanceRule": "direct-mention and quoted ayah/hadith refs map to Fact; reflection and keyword links map to Suggested/Theme; never promote science reflections to Fact"
+  },
+  "completePacksAudit": {
+    "totalHadith": 33426,
+    "totalAyahs": 6236,
+    "totalGzipBytes": 12049685,
+    "hadithLicense": "Unlicense (public domain) via fawazahmed0/hadith-api",
+    "quranPolicy": "Never bundled; metadata pointers only in ayahs.json; runtime fetch via Quran Foundation Content API under QF terms",
+    "books": {
+      "bukhari": { "count": 7257, "ar": 7257, "en": 7257, "multiGraderEntries": 0, "consensus": "Sahih", "narratorPrefix": 7152 },
+      "muslim": { "count": 7120, "ar": 7120, "en": 7120, "multiGraderEntries": 0, "consensus": "Sahih", "narratorPrefix": 1373 },
+      "abudawud": { "count": 5266, "ar": 5266, "en": 5266, "multiGraderEntries": 5266, "ungraded": 0, "narratorPrefix": 2992 },
+      "tirmidhi": { "count": 3906, "ar": 3904, "en": 3906, "multiGraderEntries": 3876, "ungraded": 30, "narratorPrefix": 3374 },
+      "nasai": { "count": 5546, "ar": 5546, "en": 5546, "multiGraderEntries": 5542, "ungraded": 4, "narratorPrefix": 5004 },
+      "ibnmajah": { "count": 4331, "ar": 4329, "en": 4331, "multiGraderEntries": 4329, "ungraded": 2, "narratorPrefix": 4041 }
+    }
+  }
+}

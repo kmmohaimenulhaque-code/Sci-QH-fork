@@ -1,3 +1,4 @@
+import { V08SettingsPanel } from "./V08SettingsPanel";
 import { useEffect, useState } from "react";
 import { href } from "../lib/router";
 import type { Settings, SyncMeta } from "../lib/store";
@@ -199,6 +200,8 @@ export function SettingsView({ settings, onSettingsChange, pn, theme = "obsidian
       </div>
 
       <PrayerNotifySettings settings={settings} onSettingsChange={onSettingsChange} pn={pn} />
+
+      <V08SettingsPanel lang={lang} />
 
       <div className="panel vault-card">
         <p className="no-accounts-pill">
