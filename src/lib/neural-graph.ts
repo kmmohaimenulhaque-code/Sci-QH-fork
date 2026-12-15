@@ -708,6 +708,27 @@ export function matchesFilter(
  * Project nodes into 2D screen coordinates and enforce LOD + hard per-frame
  * draw caps (<= 300 nodes, <= 400 edges, <= 40 labels) for 30k readiness.
  */
+export function focusLabelSet(
+  graph: Pick<NeuralGraph, "neighbors">,
+  selectedId: string | null,
+  focusMode: boolean,
+): Set<string> | null {
+  if (!focusMode || !selectedId) return null;
+  const allowed = new Set<string>([selectedId]);
+  const direct = graph.neighbors.get(selectedId);
+  if (direct) {
+    for (const id of direct) allowed.add(id);
+  }
+  return allowed;
+}
+
+export function isLabelVisibleInFocus(
+  nodeId: string,
+  allowedInFocus: Set<string> | null,
+): boolean {
+  return allowedInFocus === null || allowedInFocus.has(nodeId);
+}
+
 export function projectAndCullFrame(
   graph: NeuralGraph,
   camera: NeuralCamera,
@@ -802,14 +823,54 @@ export function projectAndCullFrame(
   const projectedMap = new Map(projected.map((p) => [p.node.id, p]));
 
   // Edge culling strictly capped at min(tierCfg.maxEdges, HARD_MAX_DRAWN_EDGES)
+  // Phase 1 (Parent-Reserve): reserve one taxonomy parent edge per drawn leaf before
+  // related/pioneer edges can consume edgeLimit, preventing visually isolated leaves.
   const edgeLimit = Math.min(tierCfg.maxEdges, HARD_MAX_DRAWN_EDGES, opts.maxEdges ?? HARD_MAX_DRAWN_EDGES);
   const edges: NeuralEdge[] = [];
+  const addedEdges = new Set<NeuralEdge>();
+  const leafWithParent = new Set<string>();
+
+  // Phase 0: selected node's taxonomy parent edge always reserved first
+  if (opts.selectedId) {
+    for (const e of graph.edges) {
+      if (edges.length >= edgeLimit) break;
+      if (e.kind !== "taxonomy") continue;
+      if (e.from !== opts.selectedId && e.to !== opts.selectedId) continue;
+      if (!projectedMap.has(e.from) || !projectedMap.has(e.to)) continue;
+      addedEdges.add(e);
+      edges.push(e);
+      leafWithParent.add(opts.selectedId);
+    }
+  }
+
+  // Phase 1: reserve one taxonomy parent edge per drawn leaf (entry/user in either endpoint)
   for (const e of graph.edges) {
     if (edges.length >= edgeLimit) break;
+    if (addedEdges.has(e) || e.kind !== "taxonomy") continue;
+    if (!projectedMap.has(e.from) || !projectedMap.has(e.to)) continue;
+    const fromNode = projectedMap.get(e.from)?.node;
+    const toNode = projectedMap.get(e.to)?.node;
+    const leaf = fromNode && (fromNode.kind === "entry" || fromNode.kind === "user")
+      ? fromNode
+      : toNode && (toNode.kind === "entry" || toNode.kind === "user")
+        ? toNode
+        : null;
+    if (leaf && !leafWithParent.has(leaf.id)) {
+      leafWithParent.add(leaf.id);
+      addedEdges.add(e);
+      edges.push(e);
+    }
+  }
+
+  // Phase 2: fill remaining edge budget in graph order (selected/taxonomy/pioneer/related)
+  for (const e of graph.edges) {
+    if (edges.length >= edgeLimit) break;
+    if (addedEdges.has(e)) continue;
     if (!projectedMap.has(e.from) || !projectedMap.has(e.to)) continue;
     const touchesSelected = opts.selectedId && (e.from === opts.selectedId || e.to === opts.selectedId);
     if (e.kind === "pioneer" && tier < 1 && !touchesSelected && opts.filter !== "pioneers") continue;
     if (e.kind === "related" && tier < 2 && !touchesSelected && opts.filter !== "gems") continue;
+    addedEdges.add(e);
     edges.push(e);
   }
 
@@ -820,9 +881,11 @@ export function projectAndCullFrame(
   const occupied = new Set<string>();
   const labels: ProjectedNode[] = [];
 
+  const allowedFocusLabels = focusLabelSet(graph, opts.selectedId, opts.focusMode);
   const labelOrder = [...projected].sort((a, b) => priorityScore(b) - priorityScore(a));
   for (const p of labelOrder) {
     if (labels.length >= labelLimit) break;
+    if (!isLabelVisibleInFocus(p.node.id, allowedFocusLabels)) continue;
     if (tier === 0 && p.node.kind === "topic" && !hasFilter && p.node.id !== opts.selectedId) continue;
     const gx = Math.floor(p.sx / cellW);
     const gy = Math.floor(p.sy / cellH);
@@ -1020,14 +1083,37 @@ export function mergeExtendedShardsIntoGraph(
       neighbors.set(n.id, new Set());
       addedEntries++;
     }
+    const resolveEndpoint = (id: string): string | null => {
+      if (nodeMap.has(id)) return id;
+      if (id.startsWith("topic:")) {
+        const slug = id.slice(6).split(":").pop() ?? "";
+        // Prefer topic node belonging to this shard's science
+        for (const n of base.nodes) {
+          if (n.kind === "topic" && n.scienceId === shard.scienceId && n.id.endsWith(`:${slug}`)) {
+            return n.id;
+          }
+        }
+        for (const n of base.nodes) {
+          if (n.kind === "topic" && n.id.endsWith(`:${slug}`)) {
+            return n.id;
+          }
+        }
+        const sciNodeId = `sci:${shard.scienceId}`;
+        if (nodeMap.has(sciNodeId)) return sciNodeId;
+      }
+      return null;
+    };
+
     for (const e of shard.edges ?? []) {
-      if (!nodeMap.has(e.from) || !nodeMap.has(e.to)) continue;
-      const key = `${e.from}|${e.to}|${e.kind}`;
+      const from = resolveEndpoint(e.from);
+      const to = resolveEndpoint(e.to);
+      if (!from || !to) continue;
+      const key = `${from}|${to}|${e.kind}`;
       if (edgeKeys.has(key)) continue;
       edgeKeys.add(key);
-      edges.push(e);
-      neighbors.get(e.from)?.add(e.to);
-      neighbors.get(e.to)?.add(e.from);
+      edges.push({ ...e, from, to });
+      neighbors.get(from)?.add(to);
+      neighbors.get(to)?.add(from);
     }
     for (const stub of shard.crossScienceStubs ?? []) {
       const target = `sci:${stub.toScienceId}`;

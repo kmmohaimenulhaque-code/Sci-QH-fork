@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Ayat & Science — Matte Black & Golden Ivory Design Tokens
+   Ayat & Science — Matte Black, Calm Slate, Fajr Indigo & Golden Ivory Tokens
    ========================================================================== */
 
 :root {
@@ -13,22 +13,26 @@
   /* Golden Ivory & Champagne Accents */
   --ivory-primary: #f4ece0;
   --ivory-secondary: #cfc5b4;
-  --ivory-muted: #8f877a;
+  --ivory-muted: #989082;
   --gold-brushed: #d4af37;
   --gold-champagne: #c9a962;
+  --on-accent: #0a0a0c;
   --gold-soft: rgba(212, 175, 55, 0.14);
   --gold-glow: rgba(212, 175, 55, 0.28);
 
   /* Hairline Borders */
-  --border-hairline: rgba(201, 169, 98, 0.18);
-  --border-hairline-strong: rgba(212, 175, 55, 0.42);
-  --border-subtle: rgba(244, 236, 224, 0.08);
+  --border-hairline: rgba(201, 169, 98, 0.22);
+  --border-hairline-strong: rgba(212, 175, 55, 0.46);
+  --border-subtle: rgba(244, 236, 224, 0.1);
+  --focus-ring: #e5c687;
 
-  /* Semantic Status (Muted Luxury Tones) */
+  /* Semantic Status & Tier Badges (WCAG 2.2 AA >= 4.5:1) */
   --status-verified: #c9a962;
   --status-verified-bg: rgba(201, 169, 98, 0.12);
   --status-allusion: #e5c687;
   --status-offline-dot: #d4af37;
+  --tier-curated: #e8c766;
+  --tier-qaf: #8fd175;
 
   /* Typography */
   --font-serif: "Cormorant Garamond", "Playfair Display", Georgia, serif;
@@ -70,15 +74,51 @@ html[data-theme="calm"] {
   --ivory-muted: #9aa5b4;
   --gold-brushed: #d2b46d;
   --gold-champagne: #c5a864;
+  --on-accent: #14181e;
   --gold-soft: rgba(210, 180, 109, 0.14);
   --gold-glow: rgba(210, 180, 109, 0.24);
-  --border-hairline: rgba(197, 168, 100, 0.22);
-  --border-hairline-strong: rgba(210, 180, 109, 0.45);
+  --border-hairline: rgba(197, 168, 100, 0.24);
+  --border-hairline-strong: rgba(210, 180, 109, 0.48);
   --border-subtle: rgba(238, 241, 244, 0.1);
+  --focus-ring: #e2c885;
+  --status-verified: #d2b46d;
+  --status-verified-bg: rgba(210, 180, 109, 0.14);
+  --status-allusion: #e2c885;
+  --status-offline-dot: #d2b46d;
+  --tier-curated: #e2c885;
+  --tier-qaf: #93d67a;
   --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 
-/* Ivory Theme (Warm light theme, WCAG AA body contrast) */
+/* Fajr Indigo Theme (Pre-dawn cobalt & warm amber, CVD-safe, Ramadan night reading) */
+html[data-theme="fajr"] {
+  --bg-obsidian: #0b1120;
+  --bg-surface: #111a2e;
+  --bg-card: #16223b;
+  --bg-card-elevated: #1c2b4a;
+  --bg-inset: #080d19;
+  --ivory-primary: #f1f5f9;
+  --ivory-secondary: #cbd5e1;
+  --ivory-muted: #94a3b8;
+  --gold-brushed: #f59e0b;
+  --gold-champagne: #fbbf24;
+  --on-accent: #0b1120;
+  --gold-soft: rgba(245, 158, 11, 0.15);
+  --gold-glow: rgba(245, 158, 11, 0.26);
+  --border-hairline: rgba(251, 191, 36, 0.22);
+  --border-hairline-strong: rgba(245, 158, 11, 0.48);
+  --border-subtle: rgba(241, 245, 249, 0.1);
+  --focus-ring: #fbbf24;
+  --status-verified: #fbbf24;
+  --status-verified-bg: rgba(245, 158, 11, 0.14);
+  --status-allusion: #fcd34d;
+  --status-offline-dot: #f59e0b;
+  --tier-curated: #fbbf24;
+  --tier-qaf: #4ade80;
+  --shadow-card: 0 10px 28px rgba(4, 8, 18, 0.55);
+}
+
+/* Ivory Theme (Warm light theme, WCAG AA body, chrome & badge contrast) */
 html[data-theme="ivory"] {
   --bg-obsidian: #faf6ee;
   --bg-surface: #f4eee1;
@@ -87,23 +127,27 @@ html[data-theme="ivory"] {
   --bg-inset: #efe8d8;
   --ivory-primary: #1f1b16;
   --ivory-secondary: #3b342b;
-  --ivory-muted: #665d50;
-  --gold-brushed: #8c6914;
-  --gold-champagne: #7a5a10;
-  --gold-soft: rgba(140, 105, 20, 0.1);
-  --gold-glow: rgba(140, 105, 20, 0.18);
-  --border-hairline: rgba(122, 90, 16, 0.22);
-  --border-hairline-strong: rgba(140, 105, 20, 0.45);
-  --border-subtle: rgba(31, 27, 22, 0.1);
-  --status-verified: #7a5a10;
-  --status-verified-bg: rgba(140, 105, 20, 0.12);
-  --status-allusion: #6d4f0a;
-  --status-offline-dot: #8c6914;
+  --ivory-muted: #574f43;
+  --gold-brushed: #7a5a10;
+  --gold-champagne: #6b4e0d;
+  --on-accent: #ffffff;
+  --gold-soft: rgba(122, 90, 16, 0.1);
+  --gold-glow: rgba(122, 90, 16, 0.18);
+  --border-hairline: rgba(122, 90, 16, 0.26);
+  --border-hairline-strong: rgba(122, 90, 16, 0.52);
+  --border-subtle: rgba(31, 27, 22, 0.12);
+  --focus-ring: #6b4e0d;
+  --status-verified: #6b4e0d;
+  --status-verified-bg: rgba(122, 90, 16, 0.12);
+  --status-allusion: #5f450b;
+  --status-offline-dot: #7a5a10;
+  --tier-curated: #6b4e0d;
+  --tier-qaf: #1e6b3a;
   --shadow-card: 0 6px 20px rgba(31, 27, 22, 0.08);
 }
 
 /* Native dropdown fix: options were white-on-white in dark themes */
-:root, html[data-theme="obsidian"], html[data-theme="calm"] { color-scheme: dark; }
+:root, html[data-theme="obsidian"], html[data-theme="calm"], html[data-theme="fajr"] { color-scheme: dark; }
 html[data-theme="ivory"] { color-scheme: light; }
 select { color-scheme: inherit; }
 select option, select optgroup {
@@ -113,4 +157,129 @@ select option, select optgroup {
 select option:checked {
   background-color: var(--bg-card-elevated);
   color: var(--gold-champagne);
+}
+
+/* #8 Burgundy Velvet & Antique Gold */
+html[data-theme="burgundy"] {
+  --bg-obsidian: #19090e;
+  --bg-surface: #200d13;
+  --bg-card: #261017;
+  --bg-card-elevated: #2d141c;
+  --bg-inset: #341720;
+
+  --ivory-primary: #faf3ee;
+  --ivory-secondary: #dfd0cb;
+  --ivory-muted: #c2a6ad;
+
+  --gold-brushed: #d9b166;
+  --gold-champagne: #e3c282;
+  --on-accent: #19090e;
+  --tier-curated: #d9b166;
+  --tier-qaf: #68d391;
+  --focus-ring: #e3c282;
+  --gold-soft: rgba(217, 177, 102, 0.14);
+  --border-hairline: rgba(217, 177, 102, 0.2);
+  --border-hairline-strong: rgba(217, 177, 102, 0.44);
+
+  color-scheme: dark;
+}
+
+/* #6 Espresso & Warm Bronze */
+html[data-theme="espresso"] {
+  --bg-obsidian: #140e0b;
+  --bg-surface: #1a120e;
+  --bg-card: #201712;
+  --bg-card-elevated: #261c16;
+  --bg-inset: #2c2019;
+
+  --ivory-primary: #f5ece2;
+  --ivory-secondary: #d7c9bd;
+  --ivory-muted: #b5a397;
+
+  --gold-brushed: #c88a55;
+  --gold-champagne: #d69f6e;
+  --on-accent: #140e0b;
+  --tier-curated: #d69f6e;
+  --tier-qaf: #68b684;
+  --focus-ring: #d69f6e;
+  --gold-soft: rgba(200, 138, 85, 0.14);
+  --border-hairline: rgba(200, 138, 85, 0.22);
+  --border-hairline-strong: rgba(200, 138, 85, 0.46);
+
+  color-scheme: dark;
+}
+
+/* #5 Deep Navy & Burnished Platinum */
+html[data-theme="navy"] {
+  --bg-obsidian: #09111e;
+  --bg-surface: #0d1626;
+  --bg-card: #101b2e;
+  --bg-card-elevated: #142137;
+  --bg-inset: #182740;
+
+  --ivory-primary: #f1f5f9;
+  --ivory-secondary: #cbd5e1;
+  --ivory-muted: #94a3b8;
+
+  --gold-brushed: #e2c792;
+  --gold-champagne: #ebd5a9;
+  --on-accent: #09111e;
+  --tier-curated: #e2c792;
+  --tier-qaf: #4fd1c5;
+  --focus-ring: #e2c792;
+  --gold-soft: rgba(226, 199, 146, 0.14);
+  --border-hairline: rgba(226, 199, 146, 0.2);
+  --border-hairline-strong: rgba(226, 199, 146, 0.44);
+
+  color-scheme: dark;
+}
+
+/* #4 Midnight Plum & Rose Gold */
+html[data-theme="plum"] {
+  --bg-obsidian: #130d18;
+  --bg-surface: #19111f;
+  --bg-card: #1e1526;
+  --bg-card-elevated: #241a2d;
+  --bg-inset: #291e33;
+
+  --ivory-primary: #f9f2f0;
+  --ivory-secondary: #dacdd2;
+  --ivory-muted: #b8a8b4;
+
+  --gold-brushed: #e0a899;
+  --gold-champagne: #eabbb0;
+  --on-accent: #130d18;
+  --tier-curated: #e0a899;
+  --tier-qaf: #68d391;
+  --focus-ring: #eabbb0;
+  --gold-soft: rgba(224, 168, 153, 0.14);
+  --border-hairline: rgba(224, 168, 153, 0.2);
+  --border-hairline-strong: rgba(224, 168, 153, 0.44);
+
+  color-scheme: dark;
+}
+
+/* #2 Imperial Emerald & Burnished Brass */
+html[data-theme="emerald"] {
+  --bg-obsidian: #061a14;
+  --bg-surface: #0a211a;
+  --bg-card: #0d2820;
+  --bg-card-elevated: #102f26;
+  --bg-inset: #13352b;
+
+  --ivory-primary: #f7f3e8;
+  --ivory-secondary: #d2dad0;
+  --ivory-muted: #a8beb4;
+
+  --gold-brushed: #c9a254;
+  --gold-champagne: #d7b670;
+  --on-accent: #061a14;
+  --tier-curated: #c9a254;
+  --tier-qaf: #6ee7b7;
+  --focus-ring: #d7b670;
+  --gold-soft: rgba(201, 162, 84, 0.14);
+  --border-hairline: rgba(201, 162, 84, 0.22);
+  --border-hairline-strong: rgba(201, 162, 84, 0.46);
+
+  color-scheme: dark;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { saveImageBlob } from "./share-image";
+import { saveImageBlob, shareCardHost } from "./share-image";
 
 describe("saveImageBlob cross-platform image saving", () => {
   const sampleBlob = new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], {
@@ -100,5 +100,18 @@ describe("saveImageBlob cross-platform image saving", () => {
     await expect(
       saveImageBlob(new Blob([]), "empty.png"),
     ).rejects.toThrow("Empty image blob");
+  });
+});
+
+describe("shareCardHost footer domain", () => {
+  it("follows the origin the card was made on", () => {
+    expect(shareCardHost("https://sci-qh-fork.vercel.app")).toBe("sci-qh-fork.vercel.app");
+    expect(shareCardHost("https://sciqh.vercel.app")).toBe("sciqh.vercel.app");
+  });
+  it("falls back to the live site for native, local or missing origins", () => {
+    expect(shareCardHost(undefined)).toBe("sciqh.vercel.app");
+    expect(shareCardHost("tauri://localhost")).toBe("sciqh.vercel.app");
+    expect(shareCardHost("http://localhost:5173")).toBe("sciqh.vercel.app");
+    expect(shareCardHost("not a url")).toBe("sciqh.vercel.app");
   });
 });

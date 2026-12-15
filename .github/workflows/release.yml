@@ -349,8 +349,7 @@ jobs:
               )
               s = s.replace(
                   'getByName("release") {',
-                  'getByName("release") {
-            signingConfig = signingConfigs.getByName("release")',
+                  'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
                   1,
               )
               p.write_text(s)

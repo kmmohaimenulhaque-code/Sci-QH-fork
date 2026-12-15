@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Entry } from "../lib/types";
 import { href } from "../lib/router";
-import { entryReference, strengthLabel } from "../lib/taxonomy";
+import { entryReference, formatHadithGradeBadge, strengthLabel } from "../lib/taxonomy";
 import { hydrateAyah, type HydrationResult, type Lang } from "../lib/quran";
 import { fmtAyahRef, fmtNum, fmtRefNumber, isRtl, languageMeta, t } from "../lib/i18n";
 import { UiIcon } from "./icons";
@@ -61,9 +61,7 @@ export function EntryCard({ entry, lang, related, bookmarked, onToggleBookmark, 
   const firstRef = entry.hadith?.references[0];
   const grade = firstRef?.grade;
   const gradedBy = firstRef?.gradedBy;
-  const gradeBadge = grade
-    ? (gradedBy ? `${grade} · ${t(lang, "gradedBy", { scholar: gradedBy })}` : grade)
-    : undefined;
+  const gradeBadge = formatHadithGradeBadge(lang, grade, gradedBy);
   const translationLang = hydration?.translationLang ?? lang;
   const pioneers = pioneersForEntry(entry);
 

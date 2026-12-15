@@ -4,7 +4,7 @@ import { href } from "../lib/router";
 import { fmtNum, isRtl, t, type LangCode } from "../lib/i18n";
 import { scienceName } from "../lib/i18n-taxonomy";
 import { entryExplanation, entryTitle, useLocaleContent } from "../lib/locale-content";
-import { entryReference, strengthLabel, taxonomy } from "../lib/taxonomy";
+import { entryReference, formatHadithGradeBadge, strengthLabel, taxonomy } from "../lib/taxonomy";
 import {
   buildFridayIcs,
   entryTier,
@@ -86,9 +86,7 @@ export function DailyHero({ entries, bookmarks, readIds, lang, onMarkRead }: {
   const title = entryTitle(locale, pick);
   const explanation = entryExplanation(locale, pick);
   const firstRef = pick.hadith?.references[0];
-  const gradeBadge = firstRef?.grade
-    ? (firstRef.gradedBy ? `${firstRef.grade} · ${t(lang, "gradedBy", { scholar: firstRef.gradedBy })}` : firstRef.grade)
-    : undefined;
+  const gradeBadge = formatHadithGradeBadge(lang, firstRef?.grade, firstRef?.gradedBy);
 
   return (
     <section className="panel daily-hero tonight-deck" aria-label={t(lang, "tonightWonders")}>
@@ -104,14 +102,19 @@ export function DailyHero({ entries, bookmarks, readIds, lang, onMarkRead }: {
       {isClosing ? (
         <div className="tonight-deck__closing">
           <h2 className="daily-hero__title">
-            {allRead ? t(lang, "tonightAllRead") : t(lang, "tonightComplete")}
+            {t(lang, "tonightEnoughForToday")}
           </h2>
-          <p className="muted">{t(lang, "tomorrowTeaser")}</p>
+          <p className="muted">
+            {allRead ? t(lang, "tonightAllRead") : t(lang, "tonightComplete")} · {t(lang, "tomorrowTeaser")}
+          </p>
           <div className="tonight-deck__actions">
             <button type="button" className="btn-outline-gold" onClick={() => setIndex(0)}>
               {t(lang, "tonightPrev")}
             </button>
-            <a className="btn-gold" href={href.search()}>
+            <a className="btn-gold" href={href.map()}>
+              {t(lang, "neuralMapOpen")}
+            </a>
+            <a className="btn-outline-gold" href={href.search()}>
               {t(lang, "tonightContinueExploring")}
             </a>
           </div>

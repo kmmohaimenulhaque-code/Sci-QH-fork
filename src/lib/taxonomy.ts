@@ -107,3 +107,18 @@ export function searchEntries(
     return terms.every((term) => haystack.includes(term));
   });
 }
+
+export function isWeakHadithGrade(grade?: string): boolean {
+  if (!grade) return false;
+  return /da.?if|weak|ضعیف|ضعيف|دঈফ|ज़ईफ़/i.test(grade);
+}
+
+export function formatHadithGradeBadge(
+  lang: LangCode,
+  grade?: string,
+  gradedBy?: string,
+): string | undefined {
+  if (!grade) return undefined;
+  const label = isWeakHadithGrade(grade) ? t(lang, "neuralMapWeakKeptTag") : grade;
+  return gradedBy ? `${label} · ${t(lang, "gradedBy", { scholar: gradedBy })}` : label;
+}

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Entry } from "../lib/types";
 import { fmtNum, isRtl, t, type LangCode } from "../lib/i18n";
 import { href } from "../lib/router";
-import { taxonomy } from "../lib/taxonomy";
+import { formatHadithGradeBadge, taxonomy } from "../lib/taxonomy";
+import { UiIcon } from "./icons";
 import { scienceName } from "../lib/i18n-taxonomy";
 import { useLocaleContent } from "../lib/locale-content";
 import { usePioneerLocale } from "../lib/pioneers";
@@ -37,6 +38,8 @@ import {
   applyCenterZoom,
   applyWheelZoom,
   buildNeuralGraph,
+  focusLabelSet,
+  isLabelVisibleInFocus,
   clampPanToViewport,
   createDefaultCamera,
   createPointerGestureState,
@@ -244,6 +247,10 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   const [scienceFilter, setScienceFilter] = useState(() => initPrefs.scienceFilter);
   const [query, setQuery] = useState("");
   const [focusMode, setFocusMode] = useState(() => initPrefs.focusMode);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
+  const fsFilterBtnRef = useRef<HTMLButtonElement>(null);
   const [showLegend, setShowLegend] = useState(false);
   const [showHint, setShowHint] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -324,7 +331,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         const w = ic.width;
         const h = ic.height;
         if (ctx) {
-          ctx.fillStyle = "#0a0a0c";
+          ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--bg-obsidian").trim() || "#0a0a0c";
           ctx.fillRect(0, 0, w, h);
           const cx = w / 2;
           const cy = h / 2;
@@ -346,14 +353,17 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
             const len = Math.min(w, h) * 0.34 * branchProg;
             const ex = cx + Math.cos(ang) * len;
             const ey = cy + Math.sin(ang) * len;
-            ctx.strokeStyle = "rgba(201, 169, 98, 0.55)";
+            const rootStyle = getComputedStyle(document.documentElement);
+            const axonColor = rootStyle.getPropertyValue("--gold-champagne").trim() || "#c9a962";
+            const bloomColor = rootStyle.getPropertyValue("--gold-brushed").trim() || "#d4af37";
+            ctx.strokeStyle = axonColor;
             ctx.lineWidth = 1.6;
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             ctx.quadraticCurveTo(cx + Math.cos(ang + 0.25) * len * 0.5, cy + Math.sin(ang + 0.25) * len * 0.5, ex, ey);
             ctx.stroke();
             if (bloomProg > 0) {
-              ctx.fillStyle = "rgba(244, 236, 224, 0.85)";
+              ctx.fillStyle = bloomColor;
               ctx.beginPath();
               ctx.arc(ex, ey, 3.5 * bloomProg, 0, Math.PI * 2);
               ctx.fill();
@@ -612,7 +622,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
       if (backdropEnabled && !lowCompositing) {
         ctx.clearRect(0, 0, w, h);
       } else {
-        ctx.fillStyle = "#0a0a0c";
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--bg-obsidian").trim() || "#0a0a0c";
         ctx.fillRect(0, 0, w, h);
       }
 
@@ -751,11 +761,13 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         ctx.restore();
       }
 
-      // Draw culled high-contrast labels
+      // Draw culled high-contrast labels (strictly selected + direct neighbours in Focus mode)
+      const allowedFocusLabels = focusLabelSet(graph, selectedId, focusMode);
       ctx.font = `500 11px Inter, Vazirmatn, sans-serif`;
       ctx.textBaseline = "middle";
       ctx.direction = isRtl(lang) ? "rtl" : "ltr";
       for (const p of frame.labels) {
+        if (!isLabelVisibleInFocus(p.node.id, allowedFocusLabels)) continue;
         const text = p.node.label.length > 26 ? `${p.node.label.slice(0, 25)}…` : p.node.label;
         const tw = ctx.measureText(text).width;
         const lx = p.baseSx + p.r + 6;
@@ -984,11 +996,51 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
     }
   };
 
+  const activeFilterCount =
+    (filter !== "all" ? 1 : 0) +
+    (scienceFilter !== "all" ? 1 : 0) +
+    (query.trim() ? 1 : 0) +
+    (focusMode ? 1 : 0);
+
+  const clearFilters = useCallback(() => {
+    setFilter("all");
+    setScienceFilter("all");
+    setQuery("");
+    setFocusMode(false);
+  }, []);
+
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    requestAnimationFrame(() => {
+      (isFullscreen ? fsFilterBtnRef.current : filterBtnRef.current)?.focus();
+    });
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (!introDone) { markIntroComplete(); return; }
+      if (nodeModalOpen) { setNodeModalOpen(false); return; }
+      if (shareModalOpen) { setShareModalOpen(false); return; }
+      if (importPreview) { setImportPreview(null); return; }
+      if (drawerOpen) { closeDrawer(); return; }
+      if (selectedId) { setSelectedId(null); return; }
+      if (cssFullscreen) { setCssFullscreen(false); setIsFullscreen(false); return; }
+      if (focusMode) { setFocusMode(false); }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
+  }, [introDone, nodeModalOpen, shareModalOpen, importPreview, drawerOpen, selectedId, cssFullscreen, focusMode, closeDrawer, markIntroComplete]);
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (e.key === "Escape") {
       if (!introDone) { markIntroComplete(); return; }
-      if (cssFullscreen) { setCssFullscreen(false); setIsFullscreen(false); return; }
+      if (nodeModalOpen) { setNodeModalOpen(false); return; }
+      if (shareModalOpen) { setShareModalOpen(false); return; }
+      if (importPreview) { setImportPreview(null); return; }
+      if (drawerOpen) { closeDrawer(); return; }
       if (selectedId) { setSelectedId(null); return; }
+      if (cssFullscreen) { setCssFullscreen(false); setIsFullscreen(false); return; }
       if (focusMode) { setFocusMode(false); return; }
     }
     if (e.key === "Enter" && e.target === canvasRef.current) {
@@ -1043,42 +1095,81 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         </div>
       )}
 
-      <div className="pioneers-nav-row">
-        <a className="link-gold" href={href.home}>{isRtl(lang) ? "→" : "←"} {t(lang, "navHome")}</a>
-        <div className="tonight-deck__actions">
+      {/* Compact Payoff-First Topbar (44px mobile / 48px desktop) */}
+      <div className="neural-topbar" role="toolbar" aria-label={t(lang, "neuralMapTitle")}>
+        <a className="chip neural-target-btn" href={href.home} aria-label={t(lang, "navHome")}>
+          <span aria-hidden="true">{isRtl(lang) ? "→" : "←"}</span>
+          <span className="neural-desktop-only">{t(lang, "navHome")}</span>
+        </a>
+
+        <div className={`neural-topbar__search${mobileSearchOpen ? " is-open" : ""}`}>
           <button
             type="button"
-            className="chip is-active"
-            onClick={() => openAddNodeModal(selectedNode?.id)}
+            className="chip neural-target-btn neural-mobile-only"
+            aria-expanded={mobileSearchOpen}
+            aria-label={t(lang, "neuralMapSearchPlaceholder")}
+            onClick={() => {
+              setMobileSearchOpen((v) => !v);
+              requestAnimationFrame(() => searchInputRef.current?.focus());
+            }}
           >
-            {t(lang, "neuralMapAddNode")}
+            <UiIcon name="search" size={16} />
           </button>
-          <button type="button" className="chip" onClick={openShareModal}>
-            {t(lang, "neuralMapShareBtn")}
-          </button>
-          <label className="chip neural-file-label">
-            {t(lang, "neuralMapImportBtn")}
-            <input
-              type="file"
-              accept=".qscience,.json"
-              className="sr-only"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                file.text().then((txt) => {
-                  const validIds = new Set(graph.nodeMap.keys());
-                  const existingIds = new Set(userState.nodes.map((n) => n.id));
-                  setImportPreview(parseNeuralPack(txt, validIds, existingIds));
-                });
-                e.target.value = "";
-              }}
-            />
-          </label>
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="neural-topbar__input"
+            value={query}
+            placeholder={t(lang, "neuralMapSearchPlaceholder")}
+            aria-label={t(lang, "neuralMapSearchPlaceholder")}
+            onChange={(e) => setQuery(e.target.value)}
+          />
         </div>
-      </div>
 
-      <h1 className="lesson-title">{t(lang, "neuralMapTitle")}</h1>
-      <p className="muted">{t(lang, "neuralMapSub")}</p>
+        <button
+          ref={filterBtnRef}
+          type="button"
+          className={`chip neural-target-btn${drawerOpen || activeFilterCount > 0 ? " is-active" : ""}`}
+          aria-expanded={drawerOpen}
+          aria-controls="neural-filters-drawer"
+          onClick={() => (drawerOpen ? closeDrawer() : setDrawerOpen(true))}
+        >
+          <span aria-hidden="true">☰</span>
+          <span>
+            {t(lang, "neuralMapFilters")}
+            {activeFilterCount > 0 ? ` (${fmtNum(lang, activeFilterCount)})` : ""}
+          </span>
+        </button>
+
+        {activeFilterCount > 0 && (
+          <button
+            type="button"
+            className="chip neural-target-btn"
+            onClick={clearFilters}
+          >
+            × {t(lang, "neuralMapClearFilters")}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={`chip neural-target-btn${listView ? " is-active" : ""}`}
+          aria-pressed={listView}
+          onClick={() => setListView((v) => !v)}
+        >
+          {listView ? t(lang, "neuralMapCanvasToggle") : t(lang, "neuralMapListToggle")}
+        </button>
+
+        <button
+          type="button"
+          className="chip neural-target-btn neural-desktop-only is-active"
+          onClick={() => openAddNodeModal(selectedNode?.id)}
+        >
+          + {t(lang, "neuralMapAddNode")}
+        </button>
+
+
+      </div>
 
       {storageNotice && (
         <div className="panel pending-note" role="status">{t(lang, "neuralMapStorageResetNotice")}</div>
@@ -1105,236 +1196,389 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
         </div>
       )}
 
-      {/* Search & Controls */}
-      <div className="neural-controls panel">
-        <div className="search-bar">
-          <input
-            ref={searchInputRef}
-            type="search"
-            value={query}
-            placeholder={t(lang, "neuralMapSearchPlaceholder")}
-            aria-label={t(lang, "neuralMapSearchPlaceholder")}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <select
-            className="halaqah-input"
-            value={scienceFilter}
-            aria-label={t(lang, "taxonomyLabel", { n: taxonomy.sciences.length })}
-            onChange={(e) => setScienceFilter(e.target.value)}
-          >
-            <option value="all">{t(lang, "neuralMapFilterAll", { n: graph.census.totalBase })}</option>
-            {taxonomy.sciences.map((s) => (
-              <option key={s.id} value={s.id}>{scienceName(lang, s.id, s.name)}</option>
-            ))}
-          </select>
-        </div>
+      {/* Main Canvas Stage (always mounted so native fullscreen persists across List/Canvas & Modals) */}
+      <div ref={stageRef} className={`neural-stage${cssFullscreen ? " is-css-fullscreen" : ""}`}>
+        {listView ? (
+          <div className="panel neural-list-view neural-list-view--in-stage" role="region" aria-label={t(lang, "neuralMapListToggle")} onPointerDown={(e) => e.stopPropagation()}>
+            <div className="tonight-deck__head">
+              <span className="science-box__label">{t(lang, "neuralMapListToggle")} ({fmtNum(lang, filteredListNodes.length)})</span>
+              <div className="tonight-deck__actions">
+                <button type="button" className="chip neural-target-btn is-active" onClick={() => setListView(false)}>
+                  {t(lang, "neuralMapCanvasToggle")}
+                </button>
+                {isFullscreen && (
+                  <button type="button" className="chip neural-target-btn" onClick={toggleFullscreen}>
+                    × {t(lang, "neuralMapFullscreenExit")}
+                  </button>
+                )}
+              </div>
+            </div>
+            <ul className="pioneer-list">
+              {filteredListNodes.map((n) => (
+                <li key={n.id} className="neural-list-row">
+                  <button
+                    type="button"
+                    className="link-gold neural-target-btn"
+                    onClick={() => { setSelectedId(n.id); setListView(false); }}
+                  >
+                    <strong>{n.label}</strong>
+                  </button>{" "}
+                  <span className="muted">({n.subLabel})</span>
+                  {n.href && (
+                    <>
+                      {" "}
+                      <a className="chip" href={n.href}>{t(lang, "neuralMapOpenInApp")}</a>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <>
+          {backdropEnabled && !lowCompositing && <div className="neural-nebula" aria-hidden="true" />}
 
-        <div className="filter-row">
-          {([
-            ["all", t(lang, "neuralMapFilterAll", { n: graph.nodes.length })],
-            ["ayah", t(lang, "filterAyahs")],
-            ["hadith", t(lang, "filterHadith")],
-            ["gems", t(lang, "neuralMapFilterGems")],
-            ["pioneers", t(lang, "pioneersTitle")],
-            ["keepsake", t(lang, "neuralMapFilterKeepsake")],
-            ["pinned", t(lang, "neuralMapFilterPinned", { n: fmtNum(lang, pinnedIds.length) as unknown as number })],
-            ["user", t(lang, "neuralMapFilterMyNodes", { n: fmtNum(lang, userState.nodes.length) as unknown as number })],
-          ] as [NeuralFilter, string][]).map(([val, label]) => (
+          {/* Top-inline-end: Fullscreen toggle (× Exit in FS, FS icon outside FS) */}
+          {isFullscreen ? (
             <button
-              key={val}
               type="button"
-              className={`filter-pill neural-target-btn${filter === val ? " is-active" : ""}`}
-              onClick={() => setFilter(val)}
+              className="chip neural-target-btn neural-fs-control neural-fs-exit"
+              aria-label={t(lang, "neuralMapFullscreenExit")}
+              aria-pressed={true}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={toggleFullscreen}
             >
-              {label}
+              × {t(lang, "neuralMapFullscreenExit")}
             </button>
-          ))}
-        </div>
-
-        <div className="tonight-deck__actions">
-          <button
-            type="button"
-            className={`chip neural-target-btn${listView ? " is-active" : ""}`}
-            aria-pressed={listView}
-            onClick={() => setListView((v) => !v)}
-          >
-            {listView ? t(lang, "neuralMapCanvasToggle") : t(lang, "neuralMapListToggle")}
-          </button>
-          <button
-            type="button"
-            className={`chip neural-target-btn${camera.mode === "2d" ? " is-active" : ""}`}
-            onClick={() => setCamera((c) => ({ ...c, mode: c.mode === "2d" ? "2.5d" : "2d" }))}
-          >
-            {camera.mode === "2d" ? t(lang, "neuralMapMode2D") : t(lang, "neuralMapMode25D")}
-          </button>
-          <button
-            type="button"
-            className={`chip neural-target-btn${focusMode ? " is-active" : ""}`}
-            aria-pressed={focusMode}
-            onClick={() => setFocusMode((f) => !f)}
-          >
-            {t(lang, "neuralMapFocusMode")}
-          </button>
-          <button
-            type="button"
-            className="chip neural-target-btn"
-            aria-label={t(lang, "neuralMapZoomIn")}
-            onClick={() => setCamera((c) => applyCenterZoom(c, 1.2, viewportSizeRef.current.width, viewportSizeRef.current.height))}
-          >+</button>
-          <button
-            type="button"
-            className="chip neural-target-btn"
-            aria-label={t(lang, "neuralMapZoomOut")}
-            onClick={() => setCamera((c) => applyCenterZoom(c, 0.82, viewportSizeRef.current.width, viewportSizeRef.current.height))}
-          >−</button>
-          <button
-            type="button"
-            className="chip neural-target-btn"
-            onClick={() => setCamera(createDefaultCamera(reduced))}
-          >
-            {t(lang, "neuralMapResetView")}
-          </button>
-          {!reduced && (
+          ) : (
             <button
               type="button"
-              className={`chip neural-target-btn${motionEnabled ? " is-active" : ""}`}
-              aria-pressed={motionEnabled}
-              onClick={() => setMotionEnabled((v) => !v)}
+              className="chip neural-target-btn neural-fs-control neural-fs-btn"
+              aria-label={t(lang, "neuralMapFullscreenEnter")}
+              aria-pressed={false}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={toggleFullscreen}
             >
-              {t(lang, "neuralMapMotion")}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
             </button>
           )}
-          <button
-            type="button"
-            className={`chip neural-target-btn${backdropEnabled ? " is-active" : ""}`}
-            aria-pressed={backdropEnabled}
-            onClick={() => setBackdropEnabled((v) => !v)}
-          >
-            {t(lang, "neuralMapBackdrop")}
-          </button>
-          <button
-            type="button"
-            className={`chip neural-target-btn${fullCorpusOn ? " is-active" : ""}`}
-            aria-pressed={fullCorpusOn}
-            onClick={toggleFullCorpus}
-          >
-            {t(lang, "neuralMapFullCorpus")}
-          </button>
-          <button
-            type="button"
-            className={`chip neural-target-btn${showLegend ? " is-active" : ""}`}
-            onClick={() => setShowLegend((v) => !v)}
-          >
-            {t(lang, "neuralMapLegend")}
-          </button>
-        </div>
-      </div>
 
-      {fullCorpusOn && corpusProgress && (
-        <div className="panel neural-corpus-status" role="status" aria-live="polite">
-          <div className="neural-corpus-status__row">
-            <span>
-              {fullCorpusLoading
-                ? t(lang, "neuralMapFullCorpusProgress", {
-                    loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
-                    total: fmtNum(lang, corpusProgress.total) as unknown as number,
-                    nodes: fmtNum(lang, corpusProgress.nodesLoaded) as unknown as number,
-                  })
-                : corpusProgress.failed.length > 0
-                  ? t(lang, "neuralMapFullCorpusPartialFail", {
-                      failed: fmtNum(lang, corpusProgress.failed.length) as unknown as number,
-                      total: fmtNum(lang, corpusProgress.total) as unknown as number,
-                      loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
-                    })
-                  : t(lang, "neuralMapFullCorpusDone", {
-                      loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
-                      total: fmtNum(lang, corpusProgress.total) as unknown as number,
-                      nodes: fmtNum(lang, corpusProgress.nodesLoaded) as unknown as number,
-                    })}
-            </span>
-            <div className="tonight-deck__actions">
-              {fullCorpusLoading && (
-                <button type="button" className="chip neural-target-btn" onClick={stopFullCorpusLoad}>
-                  {t(lang, "neuralMapFullCorpusCancel")}
+          {/* Fullscreen Persistent Corner Controls */}
+          {isFullscreen && (
+            <>
+              <div
+                className="neural-fs-dock neural-fs-dock--start"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  ref={fsFilterBtnRef}
+                  type="button"
+                  className={`chip neural-target-btn neural-fs-control${drawerOpen || activeFilterCount > 0 ? " is-active" : ""}`}
+                  aria-expanded={drawerOpen}
+                  aria-controls="neural-filters-drawer"
+                  onClick={() => (drawerOpen ? closeDrawer() : setDrawerOpen(true))}
+                >
+                  <span aria-hidden="true">☰</span>
+                  <span className="neural-pill-label">{t(lang, "neuralMapFilters")}</span>
+                  {activeFilterCount > 0 && <span>({fmtNum(lang, activeFilterCount)})</span>}
                 </button>
-              )}
-              {!fullCorpusLoading && corpusProgress.failed.length > 0 && (
-                <button type="button" className="chip is-active neural-target-btn" onClick={startFullCorpusLoad}>
-                  {t(lang, "neuralMapFullCorpusRetry")}
-                </button>
-              )}
-            </div>
-          </div>
-          <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
-            {t(lang, "neuralMapFullCorpusCaps")}
-          </p>
-        </div>
-      )}
+                {activeFilterCount > 0 && (
+                  <button
+                    type="button"
+                    className="chip neural-target-btn neural-fs-control"
+                    onClick={clearFilters}
+                  >
+                    × {t(lang, "neuralMapClearFilters")}
+                  </button>
+                )}
+              </div>
 
-      {showLegend && (
-        <div className="panel neural-legend">
-          <div className="related-chips">
-            <span className="chip">{t(lang, "neuralMapLegendTaxonomy")}</span>
-            <span className="chip">{t(lang, "neuralMapLegendPioneer")}</span>
-            <span className="chip">{t(lang, "neuralMapLegendRelated")}</span>
-            <span className="chip">{t(lang, "neuralMapLegendKeepsake")}</span>
-            <span className="chip">{t(lang, "neuralMapLegendUser")}</span>
-          </div>
-        </div>
-      )}
-
-      {/* Main Canvas Stage OR Accessible List Fallback */}
-      {listView ? (
-        <div className="panel neural-list-view" role="region" aria-label={t(lang, "neuralMapListToggle")}>
-          <ul className="pioneer-list">
-            {filteredListNodes.map((n) => (
-              <li key={n.id} className="neural-list-row">
+              <div
+                className="neural-fs-dock neural-fs-dock--end"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
-                  className="link-gold neural-target-btn"
-                  onClick={() => setSelectedId(n.id)}
+                  className={`chip neural-target-btn neural-fs-control${showLegend ? " is-active" : ""}`}
+                  aria-label={t(lang, "neuralMapLegend")}
+                  aria-pressed={showLegend}
+                  onClick={() => setShowLegend((v) => !v)}
                 >
-                  <strong>{n.label}</strong>
-                </button>{" "}
-                <span className="muted">({n.subLabel})</span>
-                {n.href && (
-                  <>
-                    {" "}
-                    <a className="chip" href={n.href}>{t(lang, "neuralMapOpenInApp")}</a>
-                  </>
+                  ?
+                </button>
+                <button
+                  type="button"
+                  className="chip neural-target-btn neural-fs-control"
+                  aria-label={t(lang, "neuralMapZoomIn")}
+                  onClick={() => setCamera((c) => applyCenterZoom(c, 1.2, viewportSizeRef.current.width, viewportSizeRef.current.height))}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  className="chip neural-target-btn neural-fs-control"
+                  aria-label={t(lang, "neuralMapZoomOut")}
+                  onClick={() => setCamera((c) => applyCenterZoom(c, 0.82, viewportSizeRef.current.width, viewportSizeRef.current.height))}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="chip neural-target-btn neural-fs-control"
+                  onClick={() => setCamera(createDefaultCamera(reduced))}
+                >
+                  {t(lang, "neuralMapResetView")}
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Inline Legend Popover */}
+          {showLegend && (
+            <div
+              className="panel neural-legend neural-legend--popover"
+              role="region"
+              aria-label={t(lang, "neuralMapLegend")}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="tonight-deck__head">
+                <span className="science-box__label">{t(lang, "neuralMapLegend")}</span>
+                <button type="button" className="chip neural-target-btn" onClick={() => setShowLegend(false)}>×</button>
+              </div>
+              <div className="related-chips">
+                <span className="chip">{t(lang, "neuralMapLegendTaxonomy")}</span>
+                <span className="chip">{t(lang, "neuralMapLegendPioneer")}</span>
+                <span className="chip">{t(lang, "neuralMapLegendRelated")}</span>
+                <span className="chip">{t(lang, "neuralMapLegendKeepsake")}</span>
+                <span className="chip">{t(lang, "neuralMapLegendUser")}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Non-Modal Live-Apply Filters Drawer (Closed 0px by default) */}
+          {drawerOpen && (
+            <aside
+              id="neural-filters-drawer"
+              className="panel neural-drawer"
+              role="region"
+              aria-label={t(lang, "neuralMapFilters")}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {/* 1. Escape / Navigation */}
+              <div className="neural-drawer__row tonight-deck__actions">
+                {isFullscreen && (
+                  <button type="button" className="chip neural-target-btn" onClick={toggleFullscreen}>
+                    × {t(lang, "neuralMapFullscreenExit")}
+                  </button>
                 )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : (
-        <div ref={stageRef} className={`neural-stage${cssFullscreen ? " is-css-fullscreen" : ""}`}>
-          {backdropEnabled && !lowCompositing && <div className="neural-nebula" aria-hidden="true" />}
-          <button
-            type="button"
-            className="chip neural-target-btn neural-fs-btn"
-            aria-label={isFullscreen ? t(lang, "neuralMapFullscreenExit") : t(lang, "neuralMapFullscreenEnter")}
-            aria-pressed={isFullscreen}
-            onClick={toggleFullscreen}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              {isFullscreen ? (
-                <>
-                  <polyline points="4 14 10 14 10 20" />
-                  <polyline points="20 10 14 10 14 4" />
-                  <line x1="14" y1="10" x2="21" y2="3" />
-                  <line x1="3" y1="21" x2="10" y2="14" />
-                </>
-              ) : (
-                <>
-                  <polyline points="15 3 21 3 21 9" />
-                  <polyline points="9 21 3 21 3 15" />
-                  <line x1="21" y1="3" x2="14" y2="10" />
-                  <line x1="3" y1="21" x2="10" y2="14" />
-                </>
-              )}
-            </svg>
-          </button>
+                <a className="chip neural-target-btn" href={href.home}>
+                  {isRtl(lang) ? "→" : "←"} {t(lang, "navHome")}
+                </a>
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${listView ? " is-active" : ""}`}
+                  aria-pressed={listView}
+                  onClick={() => setListView((v) => !v)}
+                >
+                  {t(lang, "neuralMapListToggle")}
+                </button>
+                <button
+                  type="button"
+                  className="chip neural-target-btn"
+                  aria-label={t(lang, "neuralMapClose")}
+                  onClick={closeDrawer}
+                >
+                  ×
+                </button>
+              </div>
+
+              {/* 2. Search */}
+              <div className="search-bar">
+                <UiIcon name="search" size={16} />
+                <input
+                  type="search"
+                  value={query}
+                  placeholder={t(lang, "neuralMapSearchPlaceholder")}
+                  aria-label={t(lang, "neuralMapSearchPlaceholder")}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+
+              {/* 3. 8 Entity Filter Pills */}
+              <div className="filter-row">
+                {([
+                  ["all", t(lang, "neuralMapFilterAll", { n: graph.nodes.length })],
+                  ["ayah", t(lang, "filterAyahs")],
+                  ["hadith", t(lang, "filterHadith")],
+                  ["gems", t(lang, "neuralMapFilterGems")],
+                  ["pioneers", t(lang, "pioneersTitle")],
+                  ["keepsake", t(lang, "neuralMapFilterKeepsake")],
+                  ["pinned", t(lang, "neuralMapFilterPinned", { n: fmtNum(lang, pinnedIds.length) as unknown as number })],
+                  ["user", t(lang, "neuralMapFilterMyNodes", { n: fmtNum(lang, userState.nodes.length) as unknown as number })],
+                ] as [NeuralFilter, string][]).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`filter-pill neural-target-btn${filter === val ? " is-active" : ""}`}
+                    onClick={() => setFilter(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* 4. 12-Science Domain Grid */}
+              <div className="neural-drawer__row" role="group" aria-label={t(lang, "taxonomyLabel", { n: taxonomy.sciences.length })}>
+                <div className="neural-science-grid">
+                  <button
+                    type="button"
+                    className={`filter-pill neural-target-btn${scienceFilter === "all" ? " is-active" : ""}`}
+                    onClick={() => setScienceFilter("all")}
+                  >
+                    {t(lang, "neuralMapFilterAll", { n: graph.census.totalBase })}
+                  </button>
+                  {taxonomy.sciences.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`filter-pill neural-target-btn${scienceFilter === s.id ? " is-active" : ""}`}
+                      onClick={() => setScienceFilter(s.id)}
+                    >
+                      {scienceName(lang, s.id, s.name)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5. Load Full Corpus (3,607) */}
+              <div className="neural-drawer__row">
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${fullCorpusOn ? " is-active" : ""}`}
+                  aria-pressed={fullCorpusOn}
+                  onClick={toggleFullCorpus}
+                >
+                  {t(lang, "neuralMapFullCorpus")}
+                </button>
+                {fullCorpusOn && corpusProgress && (
+                  <div className="neural-corpus-status" role="status" aria-live="polite">
+                    <div className="neural-corpus-status__row">
+                      <span>
+                        {fullCorpusLoading
+                          ? t(lang, "neuralMapFullCorpusProgress", {
+                              loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
+                              total: fmtNum(lang, corpusProgress.total) as unknown as number,
+                              nodes: fmtNum(lang, corpusProgress.nodesLoaded) as unknown as number,
+                            })
+                          : corpusProgress.failed.length > 0
+                            ? t(lang, "neuralMapFullCorpusPartialFail", {
+                                failed: fmtNum(lang, corpusProgress.failed.length) as unknown as number,
+                                total: fmtNum(lang, corpusProgress.total) as unknown as number,
+                                loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
+                              })
+                            : t(lang, "neuralMapFullCorpusDone", {
+                                loaded: fmtNum(lang, corpusProgress.loaded) as unknown as number,
+                                total: fmtNum(lang, corpusProgress.total) as unknown as number,
+                                nodes: fmtNum(lang, corpusProgress.nodesLoaded) as unknown as number,
+                              })}
+                      </span>
+                      {fullCorpusLoading && (
+                        <button type="button" className="chip neural-target-btn" onClick={stopFullCorpusLoad}>
+                          {t(lang, "neuralMapFullCorpusCancel")}
+                        </button>
+                      )}
+                      {!fullCorpusLoading && corpusProgress.failed.length > 0 && (
+                        <button type="button" className="chip is-active neural-target-btn" onClick={startFullCorpusLoad}>
+                          {t(lang, "neuralMapFullCorpusRetry")}
+                        </button>
+                      )}
+                    </div>
+                    <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+                      {t(lang, "neuralMapFullCorpusCaps")}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* 6. Modes, Legend, Add, Share/Import */}
+              <div className="tonight-deck__actions">
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${camera.mode === "2d" ? " is-active" : ""}`}
+                  onClick={() => setCamera((c) => ({ ...c, mode: c.mode === "2d" ? "2.5d" : "2d" }))}
+                >
+                  {camera.mode === "2d" ? t(lang, "neuralMapMode2D") : t(lang, "neuralMapMode25D")}
+                </button>
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${focusMode ? " is-active" : ""}`}
+                  aria-pressed={focusMode}
+                  onClick={() => setFocusMode((f) => !f)}
+                >
+                  {t(lang, "neuralMapFocusMode")}
+                </button>
+                {!reduced && (
+                  <button
+                    type="button"
+                    className={`chip neural-target-btn${motionEnabled ? " is-active" : ""}`}
+                    aria-pressed={motionEnabled}
+                    onClick={() => setMotionEnabled((v) => !v)}
+                  >
+                    {t(lang, "neuralMapMotion")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${backdropEnabled ? " is-active" : ""}`}
+                  aria-pressed={backdropEnabled}
+                  onClick={() => setBackdropEnabled((v) => !v)}
+                >
+                  {t(lang, "neuralMapBackdrop")}
+                </button>
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${showLegend ? " is-active" : ""}`}
+                  onClick={() => setShowLegend((v) => !v)}
+                >
+                  {t(lang, "neuralMapLegend")}
+                </button>
+                <button
+                  type="button"
+                  className="chip neural-target-btn is-active"
+                  onClick={() => openAddNodeModal(selectedNode?.id)}
+                >
+                  {t(lang, "neuralMapAddNode")}
+                </button>
+                <button type="button" className="chip neural-target-btn" onClick={openShareModal}>
+                  {t(lang, "neuralMapShareBtn")}
+                </button>
+                <label className="chip neural-target-btn neural-file-label">
+                  {t(lang, "neuralMapImportBtn")}
+                  <input
+                    type="file"
+                    accept=".qscience,.json"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      file.text().then((txt) => {
+                        const validIds = new Set(graph.nodeMap.keys());
+                        const existingIds = new Set(userState.nodes.map((n) => n.id));
+                        setImportPreview(parseNeuralPack(txt, validIds, existingIds));
+                      });
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+            </aside>
+          )}
+
           <canvas
             ref={canvasRef}
             className="neural-canvas"
@@ -1345,8 +1589,63 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
           />
-          {showHint && (
-            <div className="neural-hint-bar">
+
+          {/* Compact Google-Maps Style Node Card (<= 120px) */}
+          {selectedNode && (
+            <aside
+              className="panel neural-node-card"
+              role="region"
+              aria-label={selectedNode.label}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="neural-node-card__head">
+                <div className="neural-node-card__meta">
+                  <strong className="neural-node-card__title">{selectedNode.label}</strong>
+                  <span className="muted neural-node-card__sub">
+                    {selectedNode.subLabel} · {t(lang, "neuralMapConnectedCount", { n: selectedNeighbors.length })}
+                  </span>
+                </div>
+                {selectedNode.grade && (
+                  <span className="strength-badge strength-badge--grade">
+                    {formatHadithGradeBadge(lang, selectedNode.grade, selectedNode.gradedBy)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="chip neural-target-btn"
+                  aria-label={t(lang, "neuralMapClose")}
+                  onClick={() => setSelectedId(null)}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="neural-node-card__actions">
+                {selectedNode.href && (
+                  <a className="btn-gold neural-target-btn" href={selectedNode.href}>
+                    {t(lang, "neuralMapOpenInApp")}
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${focusMode ? " is-active" : ""}`}
+                  aria-pressed={focusMode}
+                  onClick={() => setFocusMode((f) => !f)}
+                >
+                  {t(lang, "neuralMapFocusMode")}
+                </button>
+                <button
+                  type="button"
+                  className={`chip neural-target-btn${pinnedSet.has(selectedNode.id) ? " is-active" : ""}`}
+                  onClick={() => togglePin(selectedNode.id)}
+                >
+                  {pinnedSet.has(selectedNode.id) ? t(lang, "neuralMapUnpin") : t(lang, "neuralMapPin")}
+                </button>
+              </div>
+            </aside>
+          )}
+
+          {showHint && !selectedNode && !drawerOpen && (
+            <div className="neural-hint-bar" onPointerDown={(e) => e.stopPropagation()}>
               <span>{t(lang, "neuralMapHint")}</span>
               <div className="tonight-deck__actions">
                 {tonightWonder && (
@@ -1362,101 +1661,15 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
                     {t(lang, "neuralMapStarterFocus")}
                   </button>
                 )}
-                {userState.nodes.length === 0 && (
-                  <button type="button" className="chip" onClick={() => openAddNodeModal()}>
-                    {t(lang, "neuralMapAddFirst")}
-                  </button>
-                )}
               </div>
             </div>
           )}
-        </div>
-      )}
+          </>
+        )}
 
-      {/* Preview Sheet */}
-      {selectedNode && (
-        <aside className="panel neural-sheet" role="dialog" aria-label={selectedNode.label}>
-          <div className="tonight-deck__head">
-            <span className="strength-badge">{selectedNode.kind}</span>
-            <button
-              type="button"
-              className="chip neural-target-btn"
-              onClick={() => setSelectedId(null)}
-            >
-              {t(lang, "neuralMapClose")}
-            </button>
-          </div>
-          <h2 className="daily-hero__title">{selectedNode.label}</h2>
-          <p className="muted">{selectedNode.subLabel}</p>
-          {selectedNode.grade && (
-            <p className="strength-badge strength-badge--grade">
-              {selectedNode.grade}{selectedNode.gradedBy ? ` · ${t(lang, "gradedBy", { scholar: selectedNode.gradedBy })}` : ""}
-            </p>
-          )}
-          {selectedNode.isGem && <p className="muted">{t(lang, "neuralMapGemAuraReason")}</p>}
-          {selectedNode.isKeepsake && <p className="muted">{t(lang, "neuralMapKeepsakeAuraReason")}</p>}
-          <p className="scope-line">{t(lang, "scopeLine")}</p>
-
-          <div className="tonight-deck__actions">
-            {selectedNode.href && (
-              <a className="btn-gold neural-target-btn" href={selectedNode.href}>
-                {t(lang, "neuralMapOpenInApp")}
-              </a>
-            )}
-            <button
-              type="button"
-              className={`btn-outline-gold neural-target-btn${pinnedSet.has(selectedNode.id) ? " is-active" : ""}`}
-              onClick={() => togglePin(selectedNode.id)}
-            >
-              {pinnedSet.has(selectedNode.id) ? t(lang, "neuralMapUnpin") : t(lang, "neuralMapPin")}
-            </button>
-            <button
-              type="button"
-              className="btn-outline-gold neural-target-btn"
-              onClick={() => openAddNodeModal(selectedNode.id)}
-            >
-              {t(lang, "neuralMapConnect")}
-            </button>
-            {selectedNode.kind === "user" && (
-              <>
-                <button
-                  type="button"
-                  className="chip neural-target-btn"
-                  onClick={() => openAddNodeModal(undefined, selectedNode)}
-                >
-                  {t(lang, "neuralMapSaveNode")}
-                </button>
-                <button
-                  type="button"
-                  className="chip neural-target-btn"
-                  onClick={() => handleDeleteCustomNode(selectedNode.id)}
-                >
-                  {t(lang, "neuralMapDeleteNode")}
-                </button>
-              </>
-            )}
-          </div>
-
-          {selectedNeighbors.length > 0 && (
-            <div className="related-chips">
-              {selectedNeighbors.map((nb) => (
-                <button
-                  key={nb.id}
-                  type="button"
-                  className="related-chip"
-                  onClick={() => setSelectedId(nb.id)}
-                >
-                  {nb.label}
-                </button>
-              ))}
-            </div>
-          )}
-        </aside>
-      )}
-
-      {/* Custom Node Modal */}
+      {/* Custom Node Modal (inside stageRef so visible in native fullscreen) */}
       {nodeModalOpen && (
-        <div className="panel neural-modal" role="dialog" aria-label={t(lang, "neuralMapAddNode")}>
+        <div className="panel neural-modal neural-modal--overlay" role="dialog" onPointerDown={(e) => e.stopPropagation()} aria-label={t(lang, "neuralMapAddNode")}>
           <label htmlFor="neural-node-title">{t(lang, "neuralMapNodeNameLabel")}</label>
           <input
             id="neural-node-title"
@@ -1507,7 +1720,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
 
       {/* Share Pack Modal */}
       {shareModalOpen && (
-        <div className="panel neural-modal" role="dialog" aria-label={t(lang, "neuralMapShareBtn")}>
+        <div className="panel neural-modal neural-modal--overlay" role="dialog" onPointerDown={(e) => e.stopPropagation()} aria-label={t(lang, "neuralMapShareBtn")}>
           <label className="chip">
             <input
               type="checkbox"
@@ -1552,7 +1765,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
 
       {/* Import Preview Modal */}
       {importPreview && (
-        <div className="panel neural-modal" role="dialog" aria-label={t(lang, "neuralMapImportBtn")}>
+        <div className="panel neural-modal neural-modal--overlay" role="dialog" onPointerDown={(e) => e.stopPropagation()} aria-label={t(lang, "neuralMapImportBtn")}>
           {!importPreview.ok ? (
             <p className="pending-note" role="alert">{importPreview.error}</p>
           ) : (
@@ -1610,6 +1823,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
           )}
         </div>
       )}
+      </div>
     </section>
   );
 }

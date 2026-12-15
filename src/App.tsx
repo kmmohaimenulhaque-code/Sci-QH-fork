@@ -176,6 +176,16 @@ export default function App() {
       setEntries(await getAllEntries());
     }
   }, []);
+  const onPackResolved = useCallback((scienceId: string, added: Entry[]) => {
+    setInstalledPacks((prev) => [...new Set([...prev, scienceId])]);
+    if (added.length > 0) {
+      setEntries((prev) => {
+        const byId = new Map((prev ?? []).map((e) => [e.id, e]));
+        for (const e of added) if (!byId.has(e.id)) byId.set(e.id, e);
+        return [...byId.values()];
+      });
+    }
+  }, []);
   const pn = usePrayerNotify(settings, updateSettings, entries, lang);
   const routeName = route.name;
   useEffect(() => {
@@ -211,7 +221,7 @@ export default function App() {
   ];
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${route.name === "map" ? " app-shell--map" : ""}`}>
       {showSplash && <AppSplash lang={lang} onDone={() => setShowSplash(false)} />}
       <header className="topbar">
         <a className="brand" href={href.home}>
@@ -236,7 +246,7 @@ export default function App() {
         </a>
       </header>
 
-      <main className="desktop-grid">
+      <main className={`desktop-grid${route.name === "map" ? " desktop-grid--map" : ""}`}>
         <aside className="panel sidebar" aria-label={t(lang, "taxonomyLabel", { n: taxonomy.sciences.length })}>
           <div className="science-box__label">
             {t(lang, "taxonomyLabel", { n: taxonomy.sciences.length })}
@@ -266,25 +276,8 @@ export default function App() {
         </aside>
 
         <section className="content-column">
-          {pn.fetchFailed && !pn.cache && route.name !== "settings" && (
-            <div className="panel prayer-banner" role="alert">
-              <span>{t(lang, "prayerConnectError")}</span>
-              <a className="btn-outline-gold" href={href.settings}>{t(lang, "navSettings")}</a>
-            </div>
-          )}
-          {pn.showFirstCardPrompt && (
-            <div className="panel prayer-banner">
-              <span>{t(lang, "firstCardPrompt")}</span>
-              <span className="sound-choices">
-                <button className="btn-outline-gold" onClick={() => pn.enableNotifications()}>
-                  {t(lang, "enableNotifications")}
-                </button>
-                <button className="chip" onClick={pn.dismissFirstCardPrompt}>
-                  {t(lang, "dismiss")}
-                </button>
-              </span>
-            </div>
-          )}
+
+
           {entries === null ? (
             <div className="panel empty-state"><p>{t(lang, "openingVault")}</p></div>
           ) : (
@@ -292,13 +285,22 @@ export default function App() {
               <RouteView
                 route={route} entries={entries} settings={settings} pn={pn}
                 readIds={readIds} onMarkRead={(id) => { markRead(id); pn.noteCardCompleted(); }} installedPacks={installedPacks}
-                onInstallPack={installPack}
+                onInstallPack={installPack} onPackResolved={onPackResolved}
                 onToggleBookmark={toggleBookmark} onImported={onImported}
                 onSettingsChange={updateSettings}
                 theme={theme}
                 onThemeChange={handleThemeChange}
               />
             </ErrorBoundary>
+          )}
+          {pn.fetchFailed && !pn.cache && route.name !== "settings" && route.name !== "map" && (
+            <details className="prayer-pill-compact">
+              <summary className="chip">{t(lang, "navSettings")} · Prayer times offline</summary>
+              <div className="panel prayer-banner" role="status">
+                <span>{t(lang, "prayerConnectError")}</span>
+                <a className="btn-outline-gold" href={href.settings}>{t(lang, "navSettings")}</a>
+              </div>
+            </details>
           )}
         </section>
 
@@ -366,6 +368,7 @@ interface ViewProps {
   onMarkRead: (id: string) => void;
   installedPacks: string[];
   onInstallPack: (scienceId: string) => Promise<void>;
+  onPackResolved: (scienceId: string, added: Entry[]) => void;
   pn: PrayerNotifyState;
   route: Route;
   entries: Entry[];
@@ -377,7 +380,7 @@ interface ViewProps {
   onThemeChange: (t: ThemeId) => void;
 }
 
-function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installedPacks, onInstallPack, onToggleBookmark, onImported, onSettingsChange, theme, onThemeChange }: ViewProps) {
+function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installedPacks, onInstallPack, onPackResolved, onToggleBookmark, onImported, onSettingsChange, theme, onThemeChange }: ViewProps) {
   const lang = settings.lang;
   const locale = useLocaleContent(lang);
   const relatedFor = (entry: Entry) => relatedChain(entry, entries, readIds, 3);
@@ -397,19 +400,19 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
   switch (route.name) {
     case "home":
       return (
-        <>
+        <div className="home-stack">
           <div className="home-head">
             <h1 className="lesson-title">{t(lang, "appTitle")}</h1>
             <span className="pill-offline">{t(lang, "offlineReady")}</span>
           </div>
+          <DailyHero entries={entries} bookmarks={settings.bookmarks} readIds={readIds} lang={lang} onMarkRead={onMarkRead} />
+          <RamadanArcBanner lang={lang} />
+          <FridayTafakkurBanner entries={entries} lang={lang} />
           <a className="search-bar search-bar--link" href={href.search()}>
             <UiIcon name="search" size={18} />
             <span className="search-bar__placeholder">{t(lang, "searchPlaceholder")}</span>
             <UiIcon name="sliders" size={18} />
           </a>
-          <RamadanArcBanner lang={lang} />
-          <FridayTafakkurBanner entries={entries} lang={lang} />
-          <DailyHero entries={entries} bookmarks={settings.bookmarks} readIds={readIds} lang={lang} onMarkRead={onMarkRead} />
           <section className="panel neural-home-cta" aria-label={t(lang, "neuralMapTitle")}>
             <div className="tonight-deck__head">
               <div className="science-box__label neural-home-label">
@@ -434,7 +437,7 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
             onInstallPack={onInstallPack} installedPacks={installedPacks} />
           <HomePioneersDrawer lang={lang} />
           <p className="muted home-note">{t(lang, "homeNote")}</p>
-        </>
+        </div>
       );
 
     case "science": {
@@ -567,7 +570,15 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
 
     case "entry": {
       const entry = entries.find((e) => e.id === route.id);
-      if (!entry) return <NotFound whatKey="whatEntry" lang={lang} />;
+      if (!entry) {
+        return (
+          <LazyEntryRoute
+            id={route.id}
+            lang={lang}
+            onResolved={(scienceId, added) => onPackResolved(scienceId, added)}
+          />
+        );
+      }
       const { science, subcategory, topic } = resolvePath(entry.topicPath);
       return (
         <>
@@ -699,6 +710,72 @@ function selectShare(locale: LocaleContent | null,
     case "collection":
       return { entries, label: t(lang, "fullCollection"), deepLinkPath: href.home };
   }
+}
+
+
+function LazyEntryRoute({
+  id,
+  lang,
+  onResolved,
+}: {
+  id: string;
+  lang: LangCode;
+  onResolved: (scienceId: string, added: Entry[]) => void;
+}) {
+  const [state, setState] = useState<
+    | { kind: "loading" }
+    | { kind: "not-found" }
+    | { kind: "error"; science: string; error: string }
+  >({ kind: "loading" });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: "loading" });
+    import("./lib/corpus")
+      .then((m) => m.resolveCorpusEntry(id))
+      .then((res) => {
+        if (cancelled) return;
+        if (res.status === "found") {
+          onResolved(res.science, res.packEntries);
+        } else if (res.status === "not-found") {
+          setState({ kind: "not-found" });
+        } else {
+          setState({ kind: "error", science: res.science, error: res.error });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setState({ kind: "error", science: "", error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    return () => { cancelled = true; };
+  }, [id, attempt, onResolved]);
+
+  if (state.kind === "not-found") {
+    return <NotFound whatKey="whatEntry" lang={lang} />;
+  }
+  if (state.kind === "error") {
+    return (
+      <div className="panel empty-state" role="alert">
+        <h2 className="lesson-title">{t(lang, "errorTitle")}</h2>
+        <p className="muted">
+          {t(lang, "errorBody")} ({state.science || id})
+        </p>
+        <div className="tonight-deck__actions" style={{ justifyContent: "center" }}>
+          <button type="button" className="btn-gold" onClick={() => setAttempt((n) => n + 1)}>
+            {t(lang, "retry")}
+          </button>
+          <a className="btn-outline-gold" href={href.map()}>{t(lang, "neuralMapTitle")}</a>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="panel empty-state" role="status" aria-live="polite">
+      <p>{t(lang, "openingVault")}</p>
+    </div>
+  );
 }
 
 function NotFound({ whatKey, lang }: { whatKey: MsgKey; lang: LangCode }) {

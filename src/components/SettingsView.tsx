@@ -43,6 +43,24 @@ export function SettingsView({ settings, onSettingsChange, pn, theme = "obsidian
       <h1 className="vault-title">{t(lang, "settingsTitle")}</h1>
       <p className="share-sheet__sub vault-subtitle">{t(lang, "settingsSub")}</p>
 
+      <div className="panel vault-card reading-room-preview" aria-label={t(lang, "settingsPreviewTitle")}>
+        <div className="tonight-deck__head">
+          <span className="science-box__label">{t(lang, "settingsPreviewTitle")}</span>
+          <span className="muted">
+            {t(lang, "settingsPreviewTheme", {
+              theme: t(lang, theme === "obsidian" ? "themeObsidian" : theme === "calm" ? "themeCalm" : theme === "fajr" ? "themeFajr" : "themeIvory"),
+              size: fmtDecimal(lang, settings.arabicSizeRem),
+            })}
+          </span>
+        </div>
+        <div className="arabic-block" dir="rtl" lang="ar" style={{ fontSize: `${settings.arabicSizeRem}rem` }}>
+          أَوَلَمْ يَرَ الَّذِينَ كَفَرُوا أَنَّ السَّمَاوَاتِ وَالْأَرْضَ كَانَتَا رَتْقًا فَفَتَقْنَاهُمَا ۖ وَجَعَلْنَا مِنَ الْمَاءِ كُلَّ شَيْءٍ حَيٍّ
+        </div>
+        <p className="translation-text">
+          Surah Al-Anbiya 21:30 — We made from water every living thing.
+        </p>
+      </div>
+
       <div className="panel vault-card">
         <h2>{t(lang, "language")}</h2>
         <p className="muted">{t(lang, "languageSub")}</p>
@@ -90,17 +108,49 @@ export function SettingsView({ settings, onSettingsChange, pn, theme = "obsidian
       {onThemeChange && (
         <div className="panel vault-card">
           <h2>{t(lang, "themeHeading")}</h2>
-          <div className="filter-row">
-            {THEMES.map(({ id }) => (
-              <button
-                key={id}
-                type="button"
-                className={`filter-pill${theme === id ? " is-active" : ""}`}
-                onClick={() => onThemeChange(id)}
-              >
-                {t(lang, id === "obsidian" ? "themeObsidian" : id === "calm" ? "themeCalm" : "themeIvory")}
-              </button>
-            ))}
+          <div className="theme-picker-groups">
+            {(["light", "dark", "colourful"] as const).map((group) => {
+              const groupLabel = t(
+                lang,
+                group === "light" ? "themeGroupLight" : group === "dark" ? "themeGroupDark" : "themeGroupColourful"
+              );
+              const items = THEMES.filter((opt) => opt.group === group);
+              return (
+                <div key={group} className="theme-group" role="group" aria-label={groupLabel}>
+                  <div className="theme-group-label">{groupLabel}</div>
+                  <div className="filter-row">
+                    {items.map((opt) => {
+                      const labelKey =
+                        opt.id === "obsidian" ? "themeObsidian"
+                          : opt.id === "calm" ? "themeCalm"
+                            : opt.id === "fajr" ? "themeFajr"
+                              : opt.id === "ivory" ? "themeIvory"
+                                : opt.id === "burgundy" ? "themeBurgundy"
+                                  : opt.id === "espresso" ? "themeEspresso"
+                                    : opt.id === "navy" ? "themeNavy"
+                                      : opt.id === "plum" ? "themePlum"
+                                        : "themeEmerald";
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={theme === opt.id}
+                          className={`filter-pill theme-pill-swatch${theme === opt.id ? " is-active" : ""}`}
+                          onClick={() => onThemeChange(opt.id)}
+                        >
+                          <span className="theme-swatch-dots" aria-hidden="true">
+                            {opt.swatches.map((hex, i) => (
+                              <span key={i} className="theme-swatch-dot" style={{ backgroundColor: hex }} />
+                            ))}
+                          </span>
+                          <span>{t(lang, labelKey)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
           </div>
           <a className="btn-outline-gold btn-block" href={href.keepsake}>
             {t(lang, "keepsakeTitle")}

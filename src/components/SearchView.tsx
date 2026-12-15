@@ -18,7 +18,9 @@ interface Props {
   showExtendedTiers?: boolean;
 }
 
-/** Search bar + All/Ayahs/Hadith filter pills over entry rows. */
+const ROOT_WONDER_SEEDS = ["Light", "Water", "Orbit", "Embryology"] as const;
+
+/** Search bar + collapsed Filter drawer + 4 Root Wonder Seeds before typing. */
 export function SearchView({ entries, lang, initialQuery, initialType, showExtendedTiers = false }: Props) {
   const locale = useLocaleContent(lang);
   const pioneerLoc = usePioneerLocale(lang);
@@ -26,7 +28,13 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
   const [type, setType] = useState<"all" | "ayah" | "hadith">(initialType);
   const [includeExtended, setIncludeExtended] = useState(showExtendedTiers);
   const [onlyGems, setOnlyGems] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [limit, setLimit] = useState(100);
+
+  const activeFilterCount =
+    (type !== "all" ? 1 : 0) +
+    (onlyGems ? 1 : 0) +
+    (includeExtended !== showExtendedTiers ? 1 : 0);
 
   const results = useMemo(() => {
     const found = searchEntries(entries, query, locale);
@@ -44,13 +52,15 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
     () => (query.trim() ? searchPioneers(query, pioneerLoc).slice(0, 6) : []),
     [query, pioneerLoc],
   );
+
+  const isPreTyping = !query.trim() && activeFilterCount === 0;
+  const visibleLimit = isPreTyping ? 3 : limit;
   const sep = " › "; // bidi mirroring flips it visually in RTL
 
   return (
     <section>
-      <h1 className="lesson-title">{t(lang, "navSearch")}</h1>
       <div className="tonight-deck__head">
-        <p className="share-sheet__sub">{t(lang, "searchSub")}</p>
+        <h1 className="lesson-title">{t(lang, "navSearch")}</h1>
         <a className="chip is-active" href={href.map()}>{t(lang, "neuralMapOpen")}</a>
       </div>
       <div className="search-bar">
@@ -61,28 +71,58 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
           aria-label={t(lang, "searchPlaceholder")}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <UiIcon name="sliders" size={18} />
+        <button
+          type="button"
+          className={`chip search-filter-toggle${filtersOpen || activeFilterCount > 0 ? " is-active" : ""}`}
+          aria-expanded={filtersOpen}
+          aria-controls="search-filters"
+          onClick={() => setFiltersOpen((v) => !v)}
+        >
+          <UiIcon name="sliders" size={16} />
+          <span>{t(lang, "neuralMapFilters")}{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}</span>
+        </button>
       </div>
-      <div className="filter-row" role="group" aria-label={t(lang, "filterByType")}>
-        {([
-          ["all", "filterAll"],
-          ["ayah", "filterAyahs"],
-          ["hadith", "filterHadith"],
-        ] as const).map(([value, key]) => (
-          <button key={value} className={`filter-pill${type === value ? " is-active" : ""}`}
-            onClick={() => setType(value)}>
-            {t(lang, key)}
+
+      {filtersOpen && (
+        <div id="search-filters" className="filter-row" role="group" aria-label={t(lang, "filterByType")}>
+          {([
+            ["all", "filterAll"],
+            ["ayah", "filterAyahs"],
+            ["hadith", "filterHadith"],
+          ] as const).map(([value, key]) => (
+            <button key={value} className={`filter-pill${type === value ? " is-active" : ""}`}
+              onClick={() => setType(value)}>
+              {t(lang, key)}
+            </button>
+          ))}
+          <button type="button" className={`filter-pill${onlyGems ? " is-active" : ""}`}
+            onClick={() => setOnlyGems((v) => !v)}>
+            {t(lang, "lesserKnownSigns")}
           </button>
-        ))}
-        <button type="button" className={`filter-pill${onlyGems ? " is-active" : ""}`}
-          onClick={() => setOnlyGems((v) => !v)}>
-          {t(lang, "lesserKnownSigns")}
-        </button>
-        <button type="button" className={`filter-pill${includeExtended ? " is-active" : ""}`}
-          onClick={() => setIncludeExtended((v) => !v)}>
-          {t(lang, "showExtendedTiers")}
-        </button>
-      </div>
+          <button type="button" className={`filter-pill${includeExtended ? " is-active" : ""}`}
+            onClick={() => setIncludeExtended((v) => !v)}>
+            {t(lang, "showExtendedTiers")}
+          </button>
+        </div>
+      )}
+
+      {isPreTyping && (
+        <div className="search-seeds" aria-label={t(lang, "searchRootSeedsTitle")}>
+          <span className="science-box__label">{t(lang, "searchRootSeedsTitle")}</span>
+          <div className="related-chips">
+            {ROOT_WONDER_SEEDS.map((seed) => (
+              <button
+                key={seed}
+                type="button"
+                className="related-chip"
+                onClick={() => setQuery(seed)}
+              >
+                {seed}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {pioneerMatches.length > 0 && (
         <div className="panel search-pioneers">
@@ -111,7 +151,7 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
         </div>
       ) : (
         <div className="topic-list">
-          {results.slice(0, limit).map((e) => {
+          {results.slice(0, visibleLimit).map((e) => {
             const { science, subcategory, topic } = resolvePath(e.topicPath);
             const path = [
               science ? scienceName(lang, science.id, science.name) : null,
@@ -134,9 +174,9 @@ export function SearchView({ entries, lang, initialQuery, initialType, showExten
           })}
         </div>
       )}
-      {results.length > limit && (
-        <button type="button" className="btn-outline-gold btn-block" onClick={() => setLimit((n) => n + 50)}>
-          {t(lang, "loadMore", { n: results.length - limit })}
+      {results.length > visibleLimit && (
+        <button type="button" className="btn-outline-gold btn-block" onClick={() => setLimit((n) => isPreTyping ? 100 : n + 50)}>
+          {t(lang, "loadMore", { n: results.length - visibleLimit })}
         </button>
       )}
     </section>

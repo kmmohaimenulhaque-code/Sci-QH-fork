@@ -19,26 +19,201 @@ export interface ShareCardEntry {
   scopeLine?: string;
 }
 
+/**
+ * Host printed on the share-card footer. On the web it follows the origin
+ * the card was actually made on, so the fork deployment prints its own
+ * domain once live; native/offline builds fall back to the live site.
+ */
+export function shareCardHost(
+  origin: string | undefined = typeof window !== "undefined" ? window.location.origin : undefined,
+): string {
+  try {
+    if (origin) {
+      const host = new URL(origin).host;
+      if (host && !/^(localhost|127\.|tauri\.|asset\.)/.test(host)) return host;
+    }
+  } catch { /* fall through to the live site */ }
+  return "sciqh.vercel.app";
+}
+
 export const SHARE_CARD_WIDTH = 1080;
 export const SHARE_CARD_HEIGHT = 1350;
 
 /** Palette copied from src/styles/tokens.css (matte obsidian / gold ivory). */
-export const SHARE_CARD_COLORS = {
-  bgObsidian: "#0a0a0c",
-  bgSurface: "#121216",
-  bgCard: "#16161b",
-  ivoryPrimary: "#f4ece0",
-  ivorySecondary: "#cfc5b4",
-  ivoryMuted: "#8f877a",
-  goldBrushed: "#d4af37",
-  goldChampagne: "#c9a962",
-  goldSoft: "rgba(212, 175, 55, 0.14)",
-  borderHairline: "rgba(201, 169, 98, 0.18)",
-  borderHairlineStrong: "rgba(212, 175, 55, 0.42)",
-} as const;
+import { storedTheme, type ThemeId } from "./theme";
+
+export interface ShareCardPalette {
+  bgObsidian: string;
+  bgSurface: string;
+  bgCard: string;
+  ivoryPrimary: string;
+  ivorySecondary: string;
+  ivoryMuted: string;
+  goldBrushed: string;
+  goldChampagne: string;
+  goldSoft: string;
+  borderHairline: string;
+  borderHairlineStrong: string;
+  daifText: string;
+  daifBorder: string;
+  daifSoft: string;
+}
+
+export const SHARE_CARD_PALETTES: Record<ThemeId, ShareCardPalette> = {
+  obsidian: {
+    bgObsidian: "#0a0a0c",
+    bgSurface: "#121216",
+    bgCard: "#16161b",
+    ivoryPrimary: "#f4ece0",
+    ivorySecondary: "#cfc5b4",
+    ivoryMuted: "#989082",
+    goldBrushed: "#d4af37",
+    goldChampagne: "#c9a962",
+    goldSoft: "rgba(212, 175, 55, 0.14)",
+    borderHairline: "rgba(201, 169, 98, 0.18)",
+    borderHairlineStrong: "rgba(212, 175, 55, 0.42)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.55)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+  calm: {
+    bgObsidian: "#181c22",
+    bgSurface: "#20252d",
+    bgCard: "#252b35",
+    ivoryPrimary: "#eef1f6",
+    ivorySecondary: "#c3cbd6",
+    ivoryMuted: "#9aa5b4",
+    goldBrushed: "#d2b46d",
+    goldChampagne: "#c5a864",
+    goldSoft: "rgba(210, 180, 109, 0.14)",
+    borderHairline: "rgba(197, 168, 100, 0.18)",
+    borderHairlineStrong: "rgba(210, 180, 109, 0.42)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.55)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+  fajr: {
+    bgObsidian: "#0b1120",
+    bgSurface: "#111a2e",
+    bgCard: "#16223b",
+    ivoryPrimary: "#f1f5f9",
+    ivorySecondary: "#cbd5e1",
+    ivoryMuted: "#94a3b8",
+    goldBrushed: "#f59e0b",
+    goldChampagne: "#fbbf24",
+    goldSoft: "rgba(245, 158, 11, 0.14)",
+    borderHairline: "rgba(251, 191, 36, 0.2)",
+    borderHairlineStrong: "rgba(245, 158, 11, 0.45)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.55)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+  ivory: {
+    bgObsidian: "#faf6ee",
+    bgSurface: "#f4eee1",
+    bgCard: "#ffffff",
+    ivoryPrimary: "#1f1b16",
+    ivorySecondary: "#453e34",
+    ivoryMuted: "#574f43",
+    goldBrushed: "#7a5a10",
+    goldChampagne: "#6b4e0d",
+    goldSoft: "rgba(122, 90, 16, 0.1)",
+    borderHairline: "rgba(122, 90, 16, 0.2)",
+    borderHairlineStrong: "rgba(122, 90, 16, 0.42)",
+    daifText: "#92400e",
+    daifBorder: "rgba(146, 64, 14, 0.48)",
+    daifSoft: "rgba(146, 64, 14, 0.1)",
+  },
+  burgundy: {
+    bgObsidian: "#19090e",
+    bgSurface: "#200d13",
+    bgCard: "#261017",
+    ivoryPrimary: "#faf3ee",
+    ivorySecondary: "#dfd0cb",
+    ivoryMuted: "#c2a6ad",
+    goldBrushed: "#d9b166",
+    goldChampagne: "#e3c282",
+    goldSoft: "rgba(217, 177, 102, 0.14)",
+    borderHairline: "rgba(217, 177, 102, 0.2)",
+    borderHairlineStrong: "rgba(217, 177, 102, 0.44)",
+    daifText: "#fcd34d",
+    daifBorder: "rgba(252, 211, 77, 0.52)",
+    daifSoft: "rgba(252, 211, 77, 0.12)",
+  },
+  espresso: {
+    bgObsidian: "#140e0b",
+    bgSurface: "#1a120e",
+    bgCard: "#201712",
+    ivoryPrimary: "#f5ece2",
+    ivorySecondary: "#d7c9bd",
+    ivoryMuted: "#b5a397",
+    goldBrushed: "#c88a55",
+    goldChampagne: "#d69f6e",
+    goldSoft: "rgba(200, 138, 85, 0.14)",
+    borderHairline: "rgba(200, 138, 85, 0.22)",
+    borderHairlineStrong: "rgba(200, 138, 85, 0.46)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.52)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+  navy: {
+    bgObsidian: "#09111e",
+    bgSurface: "#0d1626",
+    bgCard: "#101b2e",
+    ivoryPrimary: "#f1f5f9",
+    ivorySecondary: "#cbd5e1",
+    ivoryMuted: "#94a3b8",
+    goldBrushed: "#e2c792",
+    goldChampagne: "#ebd5a9",
+    goldSoft: "rgba(226, 199, 146, 0.14)",
+    borderHairline: "rgba(226, 199, 146, 0.2)",
+    borderHairlineStrong: "rgba(226, 199, 146, 0.44)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.52)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+  plum: {
+    bgObsidian: "#130d18",
+    bgSurface: "#19111f",
+    bgCard: "#1e1526",
+    ivoryPrimary: "#f9f2f0",
+    ivorySecondary: "#dacdd2",
+    ivoryMuted: "#b8a8b4",
+    goldBrushed: "#e0a899",
+    goldChampagne: "#eabbb0",
+    goldSoft: "rgba(224, 168, 153, 0.14)",
+    borderHairline: "rgba(224, 168, 153, 0.2)",
+    borderHairlineStrong: "rgba(224, 168, 153, 0.44)",
+    daifText: "#fcd34d",
+    daifBorder: "rgba(252, 211, 77, 0.52)",
+    daifSoft: "rgba(252, 211, 77, 0.12)",
+  },
+  emerald: {
+    bgObsidian: "#061a14",
+    bgSurface: "#0a211a",
+    bgCard: "#0d2820",
+    ivoryPrimary: "#f7f3e8",
+    ivorySecondary: "#d2dad0",
+    ivoryMuted: "#a8beb4",
+    goldBrushed: "#c9a254",
+    goldChampagne: "#d7b670",
+    goldSoft: "rgba(201, 162, 84, 0.14)",
+    borderHairline: "rgba(201, 162, 84, 0.22)",
+    borderHairlineStrong: "rgba(201, 162, 84, 0.46)",
+    daifText: "#fbbf24",
+    daifBorder: "rgba(251, 191, 36, 0.52)",
+    daifSoft: "rgba(251, 191, 36, 0.12)",
+  },
+};
+
+export function getShareCardPalette(theme?: ThemeId): ShareCardPalette {
+  return SHARE_CARD_PALETTES[theme ?? storedTheme()] ?? SHARE_CARD_PALETTES.obsidian;
+}
+
+export const SHARE_CARD_COLORS = SHARE_CARD_PALETTES.obsidian;
 
 const SERIF = `"Cormorant Garamond", "Playfair Display", Georgia, "Times New Roman", serif`;
-const SANS = `"Inter", "Vazirmatn", "Noto Sans", "Noto Sans Arabic", -apple-system, "Segoe UI", sans-serif`;
+const SANS = `"Inter", "Vazirmatn", "Noto Sans", "Noto Sans Arabic", "Noto Sans Bengali", "Hind Siliguri", -apple-system, "Segoe UI", sans-serif`;
 export function isRtlText(text: string): boolean {
   return /[\u0600-\u06FF]/.test(text);
 }
@@ -238,8 +413,7 @@ function drawStar(
   ctx.restore();
 }
 
-function drawDivider(ctx: CanvasRenderingContext2D, y: number, halfWidth = 190) {
-  const c = SHARE_CARD_COLORS;
+function drawDivider(ctx: CanvasRenderingContext2D, y: number, halfWidth = 190, c: ShareCardPalette = SHARE_CARD_COLORS) {
   ctx.save();
   ctx.strokeStyle = c.borderHairlineStrong;
   ctx.lineWidth = 1.5;
@@ -362,7 +536,7 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
  * Long titles/Arabic/body text shrink until the FULL text fits;
  * scripture and translation are never truncated with an ellipsis.
  */
-export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
+export async function renderShareCardPng(entry: ShareCardEntry, theme?: ThemeId): Promise<Blob> {
   if (typeof document === "undefined") {
     throw new Error("Share card rendering requires a browser canvas.");
   }
@@ -374,7 +548,7 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas 2D is not available in this browser.");
 
-  const c = SHARE_CARD_COLORS;
+  const c = getShareCardPalette(theme);
 
   /* Background: obsidian gradient + a soft gold glow behind the header. */
   const bg = ctx.createLinearGradient(0, 0, 0, SHARE_CARD_HEIGHT);
@@ -456,7 +630,7 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
   });
   ctx.direction = "ltr";
   cursor += plan.referenceLines.length * referenceLineHeight + 30;
-  drawDivider(ctx, cursor);
+  drawDivider(ctx, cursor, 190, c);
   cursor += 34;
 
   if (plan.arabicLines.length) {
@@ -468,7 +642,7 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
     });
     ctx.direction = "ltr";
     cursor += plan.arabicLines.length * plan.arabicLineHeight + 16;
-    drawDivider(ctx, cursor, 130);
+    drawDivider(ctx, cursor, 130, c);
     cursor += 40;
   }
 
@@ -492,13 +666,14 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
     let x = CENTER_X - rowWidth / 2;
     const y = badgesTop + rowIndex * (52 + 16);
     for (const pill of row) {
+      const isDaif = /da['’]?if|ضعيف|দুর্বল|ضعیف|弱|弱い/i.test(pill.label);
       roundedRectPath(ctx, x, y, pill.width, 52, 26);
-      ctx.fillStyle = c.goldSoft;
+      ctx.fillStyle = isDaif ? c.daifSoft : c.goldSoft;
       ctx.fill();
-      ctx.strokeStyle = c.borderHairlineStrong;
+      ctx.strokeStyle = isDaif ? c.daifBorder : c.borderHairlineStrong;
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      ctx.fillStyle = c.ivoryPrimary;
+      ctx.fillStyle = isDaif ? c.daifText : c.ivoryPrimary;
       ctx.fillText(pill.label, x + pill.width / 2, y + 35);
       x += pill.width + 16;
     }
@@ -518,10 +693,10 @@ export async function renderShareCardPng(entry: ShareCardEntry): Promise<Blob> {
     ctx.direction = "ltr";
   }
   // Correction contact resolved by user: GitHub Issues.
-  drawDivider(ctx, FOOTER_BASELINE - 48, 150);
+  drawDivider(ctx, FOOTER_BASELINE - 48, 150, c);
   ctx.font = `500 26px ${SERIF}`;
   ctx.fillStyle = c.ivoryMuted;
-  ctx.fillText("Ayat & Science — sciqh.vercel.app", CENTER_X, FOOTER_BASELINE - 14);
+  ctx.fillText(`Ayat & Science — ${shareCardHost()}`, CENTER_X, FOOTER_BASELINE - 14);
   ctx.font = `500 20px ${SANS}`;
   ctx.fillText("github.com/kmmohaimenulhaque-code/sci-qh/issues", CENTER_X, FOOTER_BASELINE + 14);
 

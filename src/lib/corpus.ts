@@ -285,3 +285,56 @@ export async function packStatus(
     ...(available ? { available } : {}),
   };
 }
+
+export const KNOWN_CORPUS_SCIENCES = [
+  "computer-science",
+  "astronomy",
+  "biology",
+  "chemistry",
+  "ecology",
+  "engineering",
+  "geology",
+  "mathematics",
+  "medicine",
+  "neuroscience",
+  "physics",
+  "psychology",
+] as const;
+
+/** Infer science id from a corpus shard/pack entry id suffix (`...-<science>`). */
+export function inferScienceFromEntryId(id: string): string | null {
+  for (const sci of KNOWN_CORPUS_SCIENCES) {
+    if (id.endsWith(`-${sci}`)) return sci;
+  }
+  return null;
+}
+
+export type ResolveEntryResult =
+  | { status: "found"; entry: CorpusEntry; science: string; packEntries: CorpusEntry[] }
+  | { status: "not-found" }
+  | { status: "error"; science: string; error: string };
+
+/**
+ * Lazy resolver for `#/entry/:id` when an entry is not yet in memory:
+ * infers the science pack, installs/verifies it (SHA-256 + IndexedDB merge),
+ * and returns the matched entry or an honest not-found / network-error state.
+ */
+export async function resolveCorpusEntry(
+  id: string,
+  opts?: CorpusOptions,
+): Promise<ResolveEntryResult> {
+  const science = inferScienceFromEntryId(id);
+  if (!science) return { status: "not-found" };
+  try {
+    const packEntries = await installPack(science, opts);
+    const entry = packEntries.find((e) => e.id === id);
+    if (!entry) return { status: "not-found" };
+    return { status: "found", entry, science, packEntries };
+  } catch (err) {
+    return {
+      status: "error",
+      science,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
