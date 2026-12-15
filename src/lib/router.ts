@@ -33,10 +33,41 @@ export type Route =
   | { name: "share"; scope: "card" | "topic" | "subcategory" | "science" | "collection"; ids: string[] }
   | { name: "not-found"; path: string };
 
+export function safeDecodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Produce ordered candidate entry IDs for tolerant lookup (exact -> single/double
+ * decoded -> stripped `entry:` prefix) without masking genuinely unknown IDs.
+ */
+export function normalizeEntryIdCandidates(rawId: string): string[] {
+  const seen = new Set<string>();
+  const add = (v: string) => {
+    const trimmed = v.trim();
+    if (!trimmed) return;
+    if (!seen.has(trimmed)) seen.add(trimmed);
+    if (trimmed.startsWith("entry:")) {
+      const stripped = trimmed.slice("entry:".length);
+      if (stripped && !seen.has(stripped)) seen.add(stripped);
+    }
+  };
+  add(rawId);
+  const once = safeDecodeSegment(rawId);
+  add(once);
+  const twice = safeDecodeSegment(once);
+  add(twice);
+  return [...seen];
+}
+
 export function parseHash(hash: string): Route {
   const raw = hash.replace(/^#/, "") || "/";
   const [pathPart, queryPart] = raw.split("?");
-  const seg = pathPart.split("/").filter(Boolean).map(decodeURIComponent);
+  const seg = pathPart.split("/").filter(Boolean).map(safeDecodeSegment);
   const query = new URLSearchParams(queryPart ?? "");
   if (seg.length === 0) return { name: "home" };
   if (seg[0] === "s") {

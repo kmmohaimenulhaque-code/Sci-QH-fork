@@ -1,6 +1,6 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, type ReactNode, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { Entry } from "./lib/types";
-import { href, navigate, useHashRoute, type Route } from "./lib/router";
+import { href, navigate, normalizeEntryIdCandidates, useHashRoute, type Route } from "./lib/router";
 import {
   bundledEntries, findScience, findSubcategory, findTopic, resolvePath,
   subcategoryCounts, taxonomy, topicCounts,
@@ -569,29 +569,34 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
     }
 
     case "entry": {
-      const entry = entries.find((e) => e.id === route.id);
+      const renderEntry = (entry: Entry) => {
+        const { science, subcategory, topic } = resolvePath(entry.topicPath);
+        return (
+          <>
+            <Breadcrumbs lang={lang} crumbs={[
+              ...(science ? [{ label: scienceName(lang, science.id, science.name), href: href.science(science.id) }] : []),
+              ...(science && subcategory
+                ? [{ label: subcategoryName(lang, subcategory.id, subcategory.name), href: href.subcategory(science.id, subcategory.id) }] : []),
+              ...(science && subcategory && topic
+                ? [{ label: topicName(locale, topic.id, topic.name), href: href.topic(science.id, subcategory.id, topic.id) }] : []),
+            ]} />
+            {cards([entry])}
+          </>
+        );
+      };
+      const candidates = new Set(normalizeEntryIdCandidates(route.id));
+      const entry = entries.find((e) => candidates.has(e.id));
       if (!entry) {
         return (
           <LazyEntryRoute
             id={route.id}
             lang={lang}
-            onResolved={(scienceId, added) => onPackResolved(scienceId, added)}
+            onResolved={onPackResolved}
+            renderEntry={renderEntry}
           />
         );
       }
-      const { science, subcategory, topic } = resolvePath(entry.topicPath);
-      return (
-        <>
-          <Breadcrumbs lang={lang} crumbs={[
-            ...(science ? [{ label: scienceName(lang, science.id, science.name), href: href.science(science.id) }] : []),
-            ...(science && subcategory
-              ? [{ label: subcategoryName(lang, subcategory.id, subcategory.name), href: href.subcategory(science.id, subcategory.id) }] : []),
-            ...(science && subcategory && topic
-              ? [{ label: topicName(locale, topic.id, topic.name), href: href.topic(science.id, subcategory.id, topic.id) }] : []),
-          ]} />
-          {cards([entry])}
-        </>
-      );
+      return renderEntry(entry);
     }
 
     case "search":
@@ -650,7 +655,24 @@ function RouteView({ route, entries, settings, pn, readIds, onMarkRead, installe
 
     case "share": {
       const selection = selectShare(locale, entries, route, lang);
-      if (!selection) return <NotFound whatKey="whatShareTarget" lang={lang} />;
+      if (!selection) {
+        if (route.scope === "card" && route.ids[0]) {
+          return (
+            <LazyEntryRoute
+              id={route.ids[0]}
+              lang={lang}
+              onResolved={onPackResolved}
+              renderEntry={(resolved) => (
+                <ShareSheet
+                  entries={[resolved]} lang={lang} scope="card"
+                  scopeLabel={entryTitle(locale, resolved)} deepLinkPath={href.entry(resolved.id)}
+                />
+              )}
+            />
+          );
+        }
+        return <NotFound whatKey="whatShareTarget" lang={lang} />;
+      }
       return (
         <ShareSheet
           entries={selection.entries} lang={lang} scope={route.scope}
@@ -671,7 +693,8 @@ function selectShare(locale: LocaleContent | null,
 ): { entries: Entry[]; label: string; deepLinkPath: string } | null {
   switch (route.scope) {
     case "card": {
-      const entry = entries.find((e) => e.id === route.ids[0]);
+      const candidates = new Set(normalizeEntryIdCandidates(route.ids[0] ?? ""));
+      const entry = entries.find((e) => candidates.has(e.id));
       return entry
         ? { entries: [entry], label: entryTitle(locale, entry), deepLinkPath: href.entry(entry.id) }
         : null;
@@ -717,27 +740,33 @@ function LazyEntryRoute({
   id,
   lang,
   onResolved,
+  renderEntry,
 }: {
   id: string;
   lang: LangCode;
   onResolved: (scienceId: string, added: Entry[]) => void;
+  renderEntry: (entry: Entry) => ReactNode;
 }) {
   const [state, setState] = useState<
     | { kind: "loading" }
+    | { kind: "found"; entry: Entry }
     | { kind: "not-found" }
     | { kind: "error"; science: string; error: string }
   >({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const onResolvedRef = useRef(onResolved);
+  onResolvedRef.current = onResolved;
 
   useEffect(() => {
     let cancelled = false;
-    setState({ kind: "loading" });
+    setState((prev) => (prev.kind === "found" && prev.entry.id === id ? prev : { kind: "loading" }));
     import("./lib/corpus")
       .then((m) => m.resolveCorpusEntry(id))
       .then((res) => {
         if (cancelled) return;
         if (res.status === "found") {
-          onResolved(res.science, res.packEntries);
+          setState({ kind: "found", entry: res.entry });
+          onResolvedRef.current(res.science, res.packEntries);
         } else if (res.status === "not-found") {
           setState({ kind: "not-found" });
         } else {
@@ -750,8 +779,11 @@ function LazyEntryRoute({
         }
       });
     return () => { cancelled = true; };
-  }, [id, attempt, onResolved]);
+  }, [id, attempt]);
 
+  if (state.kind === "found") {
+    return <>{renderEntry(state.entry)}</>;
+  }
   if (state.kind === "not-found") {
     return <NotFound whatKey="whatEntry" lang={lang} />;
   }

@@ -1,7 +1,9 @@
 /* Ayat & Science service worker: offline-first app shell + runtime cache.
-   Quran text is never cached here — it lives in IndexedDB via Content Sync. */
-const SHELL_CACHE = "sci-qh-shell-v1";
-const RUNTIME_CACHE = "sci-qh-runtime-v1";
+   Quran text is never cached here — it lives in IndexedDB via Content Sync.
+   v0.5.6: bumped cache names to purge stale v1 iOS/browser caches, and switched
+   /packs/* and /data/* to network-first (rejecting HTML-instead-of-JSON). */
+const SHELL_CACHE = "sci-qh-shell-v2-0.5.6";
+const RUNTIME_CACHE = "sci-qh-runtime-v2-0.5.6";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -40,7 +42,25 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Same-origin assets (hashed JS/CSS): cache first, then network + store.
+  // Corpus packs & neural shards: network-first so fresh manifests/packs win after deploy,
+  // never caching HTML fallback pages as JSON, with offline cache fallback.
+  if (url.origin === self.location.origin && (url.pathname.startsWith("/packs/") || url.pathname.startsWith("/data/"))) {
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          const ct = (res.headers.get("content-type") || "").toLowerCase();
+          if (res.ok && !ct.includes("text/html")) {
+            const copy = res.clone();
+            caches.open(RUNTIME_CACHE).then((cache) => cache.put(event.request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
+  // Same-origin hashed JS/CSS assets: cache first, then network + store.
   if (url.origin === self.location.origin) {
     event.respondWith(
       caches.match(event.request).then((cached) => {

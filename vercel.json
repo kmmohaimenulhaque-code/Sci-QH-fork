@@ -52,7 +52,7 @@
   "rewrites": [
     {
       "destination": "/index.html",
-      "source": "/((?!api/).*)"
+      "source": "/((?!api/|packs/|data/|assets/|locales/).*)"
     }
   ]
 }

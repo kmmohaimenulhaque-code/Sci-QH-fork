@@ -6,6 +6,7 @@
 // in the kv store so the UI can show what is on-device and whether a newer
 // pack is available. No Quran text rides in packs: ayahs are pointers only.
 import type { Entry } from "./types";
+import { normalizeEntryIdCandidates } from "./router";
 import { getAllEntries, kvGet, kvPut, putEntries } from "./store";
 
 /** Provenance tiers a corpus-pack entry can carry (never "curated"). */
@@ -175,6 +176,39 @@ export function mergeEntries<T extends Entry>(existing: T[], incoming: T[]): T[]
   return order.map((id) => byId.get(id) as T);
 }
 
+function looksLikeHtml(bytes: Uint8Array, contentType: string | null): boolean {
+  if (contentType && contentType.toLowerCase().includes("text/html")) return true;
+  const head = new TextDecoder().decode(bytes.slice(0, 64)).trimStart().toLowerCase();
+  return head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<");
+}
+
+function withCacheBust(url: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}cb=${Date.now()}`;
+}
+
+async function fetchBytesWithRetry(
+  url: string,
+  fetchFn: typeof fetch,
+  label: string,
+): Promise<Uint8Array> {
+  const attempt = async (targetUrl: string, bust: boolean): Promise<Uint8Array> => {
+    const res = await fetchFn(targetUrl, bust ? { cache: "no-store" } : undefined);
+    if (!res.ok) throw new Error(`${label}: HTTP ${res.status}`);
+    const ct = typeof res.headers?.get === "function" ? res.headers.get("content-type") : null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (looksLikeHtml(bytes, ct)) {
+      throw new Error(`${label}: received HTML instead of JSON`);
+    }
+    return bytes;
+  };
+  try {
+    return await attempt(url, false);
+  } catch {
+    return await attempt(withCacheBust(url), true);
+  }
+}
+
 let manifestCache: { baseUrl: string; promise: Promise<PackManifest> } | null = null;
 
 /** Fetch (and cache per base URL) the pack manifest. Pass force to refetch. */
@@ -185,9 +219,8 @@ export function fetchManifest(
   if (!opts?.force && manifestCache?.baseUrl === baseUrl) return manifestCache.promise;
   const fetchFn = opts?.fetchFn ?? fetch;
   const promise = (async () => {
-    const res = await fetchFn(`${baseUrl}manifest.json`);
-    if (!res.ok) throw new Error(`corpus manifest: HTTP ${res.status}`);
-    return parseManifest(await res.json());
+    const bytes = await fetchBytesWithRetry(`${baseUrl}manifest.json`, fetchFn, "corpus manifest");
+    return parseManifest(JSON.parse(new TextDecoder().decode(bytes)));
   })();
   manifestCache = { baseUrl, promise };
   // A failed fetch must not poison the cache; the next call retries.
@@ -224,15 +257,26 @@ export async function installPack(
 ): Promise<CorpusEntry[]> {
   const baseUrl = packsBaseUrl(opts);
   const fetchFn = opts?.fetchFn ?? fetch;
-  const manifest = await fetchManifest(opts);
-  const pack = manifest.packs.find((p) => p.science === science);
+  let manifest = await fetchManifest(opts);
+  let pack = manifest.packs.find((p) => p.science === science);
   if (!pack) throw new Error(`corpus pack: unknown science "${science}"`);
 
-  const res = await fetchFn(`${baseUrl}${pack.file}`);
-  if (!res.ok) throw new Error(`corpus pack ${science}: HTTP ${res.status}`);
-  const bytes = await res.arrayBuffer();
+  let bytes = await fetchBytesWithRetry(`${baseUrl}${pack.file}`, fetchFn, `corpus pack ${science}`);
   if (!(await verifyChecksum(bytes, pack.sha256))) {
-    throw new Error(`corpus pack ${science}: checksum mismatch, nothing installed`);
+    // Stale manifest/pack cache mismatch: force-refresh both once before failing.
+    manifest = await fetchManifest({ ...opts, force: true });
+    pack = manifest.packs.find((p) => p.science === science);
+    if (!pack) throw new Error(`corpus pack: unknown science "${science}"`);
+    const freshRes = await fetchFn(withCacheBust(`${baseUrl}${pack.file}`), { cache: "no-store" });
+    if (!freshRes.ok) throw new Error(`corpus pack ${science}: HTTP ${freshRes.status}`);
+    const ct = typeof freshRes.headers?.get === "function" ? freshRes.headers.get("content-type") : null;
+    bytes = new Uint8Array(await freshRes.arrayBuffer());
+    if (looksLikeHtml(bytes, ct)) {
+      throw new Error(`corpus pack ${science}: received HTML instead of JSON`);
+    }
+    if (!(await verifyChecksum(bytes, pack.sha256))) {
+      throw new Error(`corpus pack ${science}: checksum mismatch, nothing installed`);
+    }
   }
   const parsed = parsePackFile(JSON.parse(new TextDecoder().decode(bytes)));
   if (parsed.science !== science) {
@@ -256,7 +300,11 @@ export async function installPack(
   const installed = await readInstalled();
   installed[science] = record;
   await kvPut(INSTALLED_KV_KEY, installed);
-  return toStore as CorpusEntry[];
+
+  // Return all merged entries belonging to this pack (existing IDB + newly stored)
+  // so repeated resolveCorpusEntry calls remain idempotent.
+  const packIdSet = new Set(parsed.entries.map((e) => e.id));
+  return merged.filter((e) => packIdSet.has(e.id)) as CorpusEntry[];
 }
 
 /**
@@ -323,11 +371,17 @@ export async function resolveCorpusEntry(
   id: string,
   opts?: CorpusOptions,
 ): Promise<ResolveEntryResult> {
-  const science = inferScienceFromEntryId(id);
+  const candidates = normalizeEntryIdCandidates(id);
+  const candidateSet = new Set(candidates);
+  let science: string | null = null;
+  for (const cand of candidates) {
+    science = inferScienceFromEntryId(cand);
+    if (science) break;
+  }
   if (!science) return { status: "not-found" };
   try {
     const packEntries = await installPack(science, opts);
-    const entry = packEntries.find((e) => e.id === id);
+    const entry = packEntries.find((e) => candidateSet.has(e.id));
     if (!entry) return { status: "not-found" };
     return { status: "found", entry, science, packEntries };
   } catch (err) {
