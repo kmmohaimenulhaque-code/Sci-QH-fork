@@ -15,9 +15,9 @@ import re
 import sys
 
 SIGNING_HEADER = """val keystorePropertiesFile = rootProject.file("keystore.properties")
-val keystoreProperties = Properties()
+val keystoreProperties = java.util.Properties()
 if (keystorePropertiesFile.exists()) {
-    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+    java.io.FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 val hasReleaseKeystore = keystorePropertiesFile.exists() &&
     !keystoreProperties.getProperty("storeFile").isNullOrBlank() &&
@@ -56,14 +56,7 @@ PACKAGING_16KB_BLOCK = """    packaging {
 def patch_build_gradle_kts(src: str) -> str:
     out = src
 
-    # 1. Ensure imports are at the very top of build.gradle.kts (before plugins {})
-    imports_to_add: list[str] = []
-    if "import java.io.FileInputStream" not in out:
-        imports_to_add.append("import java.io.FileInputStream")
-    if "import java.util.Properties" not in out:
-        imports_to_add.append("import java.util.Properties")
-    if imports_to_add:
-        out = "\n".join(imports_to_add) + "\n" + out
+    # 1. Fully-qualified java.io.FileInputStream & java.util.Properties avoid Gradle .kts plugins{} import-order issues
 
     # 2. Inject optional keystore loader before `android {`
     if "val keystorePropertiesFile" not in out:

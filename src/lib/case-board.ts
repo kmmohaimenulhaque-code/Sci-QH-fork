@@ -77,6 +77,7 @@ export interface CaseString {
   arrow: boolean;
   label?: string;
   authorLabel?: string;
+  controlOffset?: { x: number; y: number };
 }
 
 export interface CaseFrame {
@@ -348,8 +349,22 @@ export function addPinsWithDedupe(
   const nextPins = [...board.pins];
   let addedCount = 0;
   let skippedDuplicates = 0;
-  const baseX = 80 + (board.pins.length % 4) * 40;
-  const baseY = 80 + Math.floor(board.pins.length / 4) * 36;
+  const overlapsExisting = (cx: number, cy: number): boolean =>
+    nextPins.some((ep) => {
+      const ew = ep.width ?? 220;
+      const eh = ep.height ?? 130;
+      return cx < ep.x + ew + 30 && cx + 220 + 30 > ep.x && cy < ep.y + eh + 30 && cy + 130 + 30 > ep.y;
+    });
+
+  const findFreeSlot = (idx: number): { x: number; y: number } => {
+    for (let step = 0; step < 64; step++) {
+      const slot = idx + step;
+      const cx = 60 + (slot % 4) * 260;
+      const cy = 60 + Math.floor(slot / 4) * 180;
+      if (!overlapsExisting(cx, cy)) return { x: cx, y: cy };
+    }
+    return { x: 60 + (idx % 4) * 260, y: 60 + Math.floor(idx / 4) * 180 };
+  };
 
   for (const item of limited) {
     const cKey = item.sourceRef?.canonicalKey;
@@ -358,11 +373,12 @@ export function addPinsWithDedupe(
       continue;
     }
     if (cKey) existingKeys.add(cKey);
+    const pos = findFreeSlot(nextPins.length);
     nextPins.push({
       ...item,
       id: `pin-${Date.now()}-${addedCount}-${Math.random().toString(36).slice(2, 6)}`,
-      x: baseX + (addedCount % 3) * 250,
-      y: baseY + Math.floor(addedCount / 3) * 165,
+      x: pos.x,
+      y: pos.y,
     });
     addedCount++;
   }
@@ -742,4 +758,35 @@ export function saveCaseBoards(boards: CaseBoard[]): void {
   } catch {
     /* ignore */
   }
+}
+
+export function computePinPerimeterAnchor(
+  fromPin: Pick<CasePin, "x" | "y" | "width" | "height">,
+  toPin: Pick<CasePin, "x" | "y" | "width" | "height">,
+): { x1: number; y1: number; x2: number; y2: number } {
+  const fw = fromPin.width ?? 220;
+  const fh = fromPin.height ?? 116;
+  const tw = toPin.width ?? 220;
+  const th = toPin.height ?? 116;
+  const fcX = fromPin.x + fw / 2;
+  const fcY = fromPin.y + fh / 2;
+  const tcX = toPin.x + tw / 2;
+  const tcY = toPin.y + th / 2;
+  const dx = tcX - fcX;
+  const dy = tcY - fcY;
+  if (dx === 0 && dy === 0) return { x1: fcX, y1: fcY, x2: tcX, y2: tcY };
+  const s1 = Math.min(
+    dx !== 0 ? (fw / 2) / Math.abs(dx) : Infinity,
+    dy !== 0 ? (fh / 2) / Math.abs(dy) : Infinity,
+  );
+  const s2 = Math.min(
+    dx !== 0 ? (tw / 2) / Math.abs(dx) : Infinity,
+    dy !== 0 ? (th / 2) / Math.abs(dy) : Infinity,
+  );
+  return {
+    x1: Math.round(fcX + dx * s1),
+    y1: Math.round(fcY + dy * s1),
+    x2: Math.round(tcX - dx * s2),
+    y2: Math.round(tcY - dy * s2),
+  };
 }

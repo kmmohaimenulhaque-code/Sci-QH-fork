@@ -13,6 +13,7 @@ import { tV08 } from "../lib/i18n-v08";
 import {
   buildRoot40kAtlas,
   expandRadialBranch,
+  expandReal40kBranch,
   boardToAtlasGraph,
   probeGpuFullRenderCapability,
   MAX_ACTIVE_ATLAS_NODES,
@@ -223,44 +224,40 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   const toggleFullRenderGpu = useCallback(() => {
     if (fullRenderGpu) {
       setFullRenderGpu(false);
-      setGpuStatusMsg("Safe hierarchical mode active.");
+      setGpuStatusMsg("Safe Canvas2D hierarchical mode active.");
       return;
     }
     const probe = probeGpuFullRenderCapability();
     if (!probe.capable) {
       setFullRenderGpu(false);
-      setGpuStatusMsg(`GPU fallback: ${probe.reason}`);
+      setGpuStatusMsg(`Safe Canvas2D mode: ${probe.reason}`);
       return;
     }
     setFullRenderGpu(true);
-    setGpuStatusMsg(`GPU Full Render active (${probe.backend}, watchdog >= ${GPU_WATCHDOG_MIN_FPS} fps).`);
+    setGpuStatusMsg(
+      probe.lowCoreWarning
+        ? `${probe.reason}`
+        : `GPU Full Render active (${probe.backend}, watchdog >= ${GPU_WATCHDOG_MIN_FPS} fps).`,
+    );
   }, [fullRenderGpu]);
 
   const handleExpand40kNode = useCallback((nodeId: string) => {
     const parent = atlasState.nodes.find((n) => n.id === nodeId);
     if (!parent) return;
-    const nextTierMap: Record<AtlasNode["tier"], AtlasNode["tier"]> = {
-      root: "surah",
-      surah: "ayah",
-      ayah: "book",
-      book: "kitab",
-      kitab: "bab",
-      bab: "hadith",
-      hadith: "hadith",
-      "user-pin": "user-pin",
-    };
-    const nextTier = nextTierMap[parent.tier];
-    const children = Array.from({ length: 6 }, (_, i) => ({
-      id: `${parent.id}:${nextTier}:${i + 1}`,
-      label: `${nextTier.toUpperCase()} ${i + 1} (${parent.label.slice(0, 18)})`,
-      tier: nextTier,
-      linkKind: (i % 2 === 0 ? "fact" : "suggested") as "fact" | "suggested",
+    const realEntries = entries.map((e) => ({
+      id: e.id,
+      type: e.type,
+      ref: e.ayah ? `${e.ayah.surah}:${e.ayah.ayahFrom}` : e.hadith?.references?.[0] ? `${e.hadith.references[0].book} ${e.hadith.references[0].number}` : e.id,
+      title: e.title,
+      scienceId: e.topicPath[0] || "astronomy",
+      grade: e.hadith?.references?.[0]?.grade,
     }));
     setAtlasState((prev) => {
-      const res = expandRadialBranch(parent, children, prev.nodes);
-      return { nodes: res.nodes, edges: [...prev.edges, ...res.edges].slice(-800) };
+      const res = expandReal40kBranch(parent, realEntries, prev.nodes);
+      return { nodes: res.nodes, edges: [...prev.edges, ...res.edges].slice(-1200) };
     });
-  }, [atlasState.nodes]);
+  }, [atlasState.nodes, entries]);
+
 
   const addSelectedNodeToCaseBoard = useCallback((node: NeuralNode) => {
     const chosenId = targetBoardId || caseBoards[0]?.id;
@@ -445,6 +442,14 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
   const [showLegend, setShowLegend] = useState(false);
   const [showHint, setShowHint] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!pipeline40kMode || !selectedId) return;
+    const isAtlas = atlasState.nodes.some((n) => n.id === selectedId);
+    const hasChild = atlasState.nodes.some((n) => n.parentId === selectedId);
+    if (isAtlas && !hasChild) {
+      handleExpand40kNode(selectedId);
+    }
+  }, [pipeline40kMode, selectedId, atlasState.nodes, handleExpand40kNode]);
   const [camera, setCamera] = useState<NeuralCamera>(() => initPrefs.camera);
 
   // Modals: Add/Edit Node, Share Pack, Import Preview
@@ -1830,7 +1835,7 @@ export function NeuralMapView({ entries, lang, focusParam, readIds, bookmarks }:
           {/* Compact Google-Maps Style Node Card (<= 120px) */}
           {selectedNode && (
             <aside
-              className="panel neural-node-card"
+              className={`panel neural-node-card${drawerOpen ? " is-drawer-offset" : ""}`}
               role="region"
               aria-label={selectedNode.label}
               onPointerDown={(e) => e.stopPropagation()}

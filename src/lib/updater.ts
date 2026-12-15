@@ -103,3 +103,28 @@ export async function runManualUpdateCheck(
     actionNote,
   };
 }
+
+
+export function buildLocalBugReportJson(context: {
+  version: string;
+  safeMode: boolean;
+  flags: Record<string, unknown>;
+  gpuReason: string;
+  activeSpace: string;
+}): string {
+  return JSON.stringify(
+    {
+      generatedAt: new Date().toISOString(),
+      version: context.version,
+      safeMode: context.safeMode,
+      flags: context.flags,
+      gpuProbe: context.gpuReason,
+      activeSpace: context.activeSpace,
+      userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "node",
+      hardwareConcurrency: typeof navigator !== "undefined" ? navigator.hardwareConcurrency ?? null : null,
+      note: "Local diagnostics only — zero credentials or personal notes included.",
+    },
+    null,
+    2,
+  );
+}

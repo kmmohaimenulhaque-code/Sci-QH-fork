@@ -79,7 +79,7 @@ beforeEach(() => {
 
 describe("v0.8.0 Feature Flags, Safe Mode & 14-Language i18n", () => {
   it("supports all 4 a/b flag combinations and session-scoped 2-crash Safe Mode", () => {
-    expect(APP_VERSION).toBe("0.8.2");
+    expect(APP_VERSION).toBe("0.8.3");
     expect(readFeatureFlags("?flags=a=1,b=0")).toMatchObject({ caseBoard: true, hadithEverywhere: false });
     expect(readFeatureFlags("?flags=a=0,b=1")).toMatchObject({ caseBoard: false, hadithEverywhere: true });
     expect(readFeatureFlags("?flags=a=0,b=0")).toMatchObject({ caseBoard: false, hadithEverywhere: false });
@@ -332,7 +332,7 @@ describe("v0.8.0 Hadith Everywhere, Search, 40K Atlas, Persistence & Updater", (
   });
 });
 
-describe("v0.8.2 verified defects fix guards", () => {
+describe("v0.8.3 verified defects fix guards", () => {
   it("NeuralMapView.tsx is wired to 40K atlas, GPU Full Render + watchdog, My Connections, Board-to-Map, Add-to-Case-Board & persistence", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -453,7 +453,7 @@ describe("v0.8.2 verified defects fix guards", () => {
       },
       updater: {
         lastCheckedAt: "2026-12-15T07:00:00Z",
-        latestKnownVersion: "0.8.2",
+        latestKnownVersion: "0.8.3",
         autoCheckOptIn: true,
       },
     });
@@ -463,12 +463,12 @@ describe("v0.8.2 verified defects fix guards", () => {
     expect(loaded.map.myConnectionsOverlay).toBe(true);
     expect(loaded.map.selectedBoardForMap).toBe("tpl-tafsir");
     expect(loaded.books.bookId).toBe("muslim");
-    expect(loaded.updater.latestKnownVersion).toBe("0.8.2");
+    expect(loaded.updater.latestKnownVersion).toBe("0.8.3");
     expect(loaded.updater.autoCheckOptIn).toBe(true);
   });
 });
 
-describe("v0.8.2 workflow failure guards (search.worker + Android Gradle Kotlin signing)", () => {
+describe("v0.8.3 workflow failure guards (search.worker + Android Gradle Kotlin signing)", () => {
   it("verifies src/workers/search.worker.ts and every relative import/worker URL in src/ resolves on disk", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -533,11 +533,9 @@ android {
     execFileSync("python3", [scriptPath, gradleFile], { stdio: "pipe" });
 
     const patched = fs.readFileSync(gradleFile, "utf8");
-    const lines = patched.split("\n");
-    expect(lines[0]).toBe("import java.io.FileInputStream");
-    expect(lines[1]).toBe("import java.util.Properties");
-    expect(patched.match(/import java\.io\.FileInputStream/g)?.length).toBe(1);
-    expect(patched.match(/import java\.util\.Properties/g)?.length).toBe(1);
+    expect(patched).toContain("java.io.FileInputStream(keystorePropertiesFile)");
+    expect(patched).toContain("java.util.Properties()");
+    expect(patched.match(/val keystorePropertiesFile/g)?.length).toBe(1);
     expect(patched).toContain("if (keystorePropertiesFile.exists())");
     expect(patched).toContain('signingConfigs.findByName("release")');
     expect(patched).toContain("compileSdk = 35");
@@ -549,5 +547,146 @@ android {
     expect(releaseYml).toContain("python3 scripts/configure-android-signing.py");
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("v0.8.3 bug-fix regressions (drag/resize/wires, 40K, GPU cores=2, settings, Ayah-by-Ayah, phone)", () => {
+  it("collision-free spawn + perimeter wire anchor math prevents overlapping pins and buried wires", async () => {
+    const { STARTER_TEMPLATES } = await import("./case-templates");
+    const { addPinsWithDedupe, computePinPerimeterAnchor } = await import("./case-board");
+
+    const waterCycle = STARTER_TEMPLATES.find((t) => t.id === "tpl-water-cycle")!.build();
+    const res = addPinsWithDedupe(waterCycle, [
+      { kind: "image", title: "যমযম টাওয়ার.jpg", body: "Image (25 KB)" },
+    ]);
+    expect(res.addedCount).toBe(1);
+    const newPin = res.board.pins[res.board.pins.length - 1];
+    // Verify 0 bounding-box overlap with any existing pin
+    for (const ep of waterCycle.pins) {
+      const overlap =
+        newPin.x < ep.x + 220 && newPin.x + 220 > ep.x &&
+        newPin.y < ep.y + 116 && newPin.y + 116 > ep.y;
+      expect(overlap).toBe(false);
+    }
+
+    const a = { x: 60, y: 70, width: 220, height: 116 };
+    const b = { x: 400, y: 70, width: 220, height: 116 };
+    const anchor = computePinPerimeterAnchor(a, b);
+    // Endpoints lie on pin borders (x1 = 60 + 220 = 280, x2 = 400), NOT centers (170, 510)
+    expect(anchor.x1).toBe(280);
+    expect(anchor.x2).toBe(400);
+  });
+
+  it("CaseBoardView implements zoom-normalized drag/pan/resize/ports/midpoint & image thumbnails", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const cb = fs.readFileSync(path.resolve(process.cwd(), "src/components/CaseBoardView.tsx"), "utf8");
+    expect(cb).toContain("(e.clientX - d.startClientX) / z");
+    expect(cb).toContain("Math.max(160, Math.round(d.origW + dx))");
+    expect(cb).toContain("Math.max(80, Math.round(d.origH + dy))");
+    expect(cb).toContain('kind: "wire-port"');
+    expect(cb).toContain('kind: "midpoint"');
+    expect(cb).toContain("cb-pin__img");
+    expect(cb).toContain("pushBoardUndoSnapshot(prev, d.snapshot)");
+  });
+
+  it("40K root atlas has connected edges and expandReal40kBranch expands > 57 and <= 550 with real entries", async () => {
+    const { buildRoot40kAtlas, expandReal40kBranch, MAX_ACTIVE_ATLAS_NODES } = await import("./neural-40k");
+    const root = buildRoot40kAtlas();
+    expect(root.nodes.length).toBe(57);
+    expect(root.edges.length).toBeGreaterThan(0);
+
+    const sampleEntries = Array.from({ length: 12 }, (_, i) => ({
+      id: `ayah-1-${i + 1}`,
+      type: "ayah" as const,
+      ref: `1:${i + 1}`,
+      title: `Verse ${i + 1}`,
+      scienceId: "astronomy",
+    }));
+    const surahParent = root.nodes.find((n) => n.id === "surah-group:1")!;
+    const expanded = expandReal40kBranch(surahParent, sampleEntries, root.nodes);
+    expect(expanded.nodes.length).toBeGreaterThan(57);
+    expect(expanded.nodes.length).toBeLessThanOrEqual(MAX_ACTIVE_ATLAS_NODES);
+    expect(expanded.edges.length).toBeGreaterThan(0);
+  });
+
+  it("GPU probe allows hardwareConcurrency=2 capable WebGL2 device with soft warning instead of hard block", async () => {
+    const { probeGpuFullRenderCapability } = await import("./neural-40k");
+    const origDoc = globalThis.document;
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        createElement: () => ({
+          getContext: () => ({
+            MAX_TEXTURE_SIZE: 0x0D33,
+            getParameter: () => 8192,
+            getExtension: () => ({ loseContext: () => {} }),
+          }),
+        }),
+      },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { hardwareConcurrency: 2 },
+    });
+    const res = probeGpuFullRenderCapability();
+    expect(res.capable).toBe(true);
+    expect(res.lowCoreWarning).toBe(true);
+    expect(res.reason).toContain("2 cores");
+    Object.defineProperty(globalThis, "document", { configurable: true, value: origDoc });
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+  });
+
+  it("V08SettingsPanel uses 4 plain-language groups, search, and hides codenames/CI secrets under Developer", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const sp = fs.readFileSync(path.resolve(process.cwd(), "src/components/V08SettingsPanel.tsx"), "utf8");
+    expect(sp).toContain("1. Study Space");
+    expect(sp).toContain("2. Offline Hadith Books");
+    expect(sp).toContain("3. Backups");
+    expect(sp).toContain("4. Developer");
+    expect(sp).toContain("Search settings...");
+    expect(sp).not.toContain("v0.6.0a");
+    expect(sp).not.toContain("v0.6.0b");
+    expect(sp).toContain("buildLocalBugReportJson");
+  });
+
+  it("Ayah-by-Ayah 114-Surah metadata, Al-Baqarah 286 clamp, and search persistence round-trip", async () => {
+    const { SURAHS_114, clampSurahAyahRange } = await import("./surahs");
+    expect(SURAHS_114.length).toBe(114);
+    expect(SURAHS_114[1].name).toBe("Al-Baqarah");
+    expect(SURAHS_114[1].ayahCount).toBe(286);
+
+    const range = clampSurahAyahRange(2, 280, 20);
+    expect(range.from).toBe(280);
+    expect(range.to).toBe(286);
+
+    localStorage.clear();
+    updatePersistedSettings({
+      filters: {
+        ...loadPersistedSettings().filters,
+        ayahByAyahSort: true,
+        searchType: "ayah",
+      },
+      books: {
+        ...loadPersistedSettings().books,
+        topicId: "2",
+        scrollOffset: 255,
+      },
+    });
+    const restored = loadPersistedSettings();
+    expect(restored.filters.ayahByAyahSort).toBe(true);
+    expect(restored.books.topicId).toBe("2");
+    expect(restored.books.scrollOffset).toBe(255);
+  });
+
+  it("Phone bottom node card & desktop drawer offset CSS prevent clipping", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(process.cwd(), "src/styles/components.css"), "utf8");
+    expect(css).toContain(".neural-node-card.is-drawer-offset");
+    expect(css).toContain(".neural-node-card__actions .btn-gold");
+    expect(css).toContain("white-space: nowrap");
   });
 });

@@ -204,7 +204,7 @@ jobs:
           if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "ndk;26.1.10909125" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          "$SDKMANAGER" "ndk;26.1.10909125" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
           {
             echo "ANDROID_HOME=$ANDROID_HOME"
             echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
@@ -284,8 +284,30 @@ jobs:
           EOF
           python3 scripts/configure-android-signing.py src-tauri/gen/android/app/build.gradle.kts
 
+      - name: Android preflight checks (worker, NDK, API35, Rust targets, signing)
+        shell: bash
+        run: |
+          test -f src/workers/search.worker.ts || { echo "::error::Missing src/workers/search.worker.ts"; exit 1; }
+          if [ ! -d "$NDK_HOME" ]; then
+            FALLBACK_NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+            test -n "$FALLBACK_NDK" || { echo "::error::No Android NDK found under $ANDROID_HOME/ndk"; exit 1; }
+            echo "NDK_HOME=$FALLBACK_NDK" >> "$GITHUB_ENV"
+          fi
+          test -d "$ANDROID_HOME/platforms/android-35" || { echo "::error::Missing android-35 platform"; exit 1; }
+          grep -q 'signingConfigs.findByName("release")' src-tauri/gen/android/app/build.gradle.kts || { echo "::error::Signing config missing in build.gradle.kts"; exit 1; }
+          grep -q 'compileSdk = 35' src-tauri/gen/android/app/build.gradle.kts || { echo "::error::compileSdk = 35 missing in build.gradle.kts"; exit 1; }
+          rustup target list --installed | grep -q aarch64-linux-android || { echo "::error::Missing aarch64-linux-android target"; exit 1; }
+          echo "Android preflight OK"
+
       - name: Build stripped per-ABI release APKs
-        run: npm run tauri android build -- --apk --split-per-abi
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run tauri android build -- --apk --split-per-abi 2>&1 | tee /tmp/android-build.log || {
+            echo "=== ANDROID GRADLE ERROR TAIL ==="
+            tail -n 120 /tmp/android-build.log
+            exit 1
+          }
 
       - name: Collect and upload per-ABI APKs to the release
         shell: bash

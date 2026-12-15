@@ -1750,3 +1750,111 @@ select:disabled {
   border-color: var(--gold-brushed);
   font-weight: 600;
 }
+
+/* --- v0.8.3 Case Board Drag/Resize/Ports, Settings Groups & Phone Node Card Polish --- */
+.cb-pin {
+  user-select: none;
+  touch-action: none;
+  z-index: 2;
+}
+.cb-pin.is-selected {
+  z-index: 3;
+  border-color: var(--gold-brushed);
+  box-shadow: 0 0 0 2px var(--gold-glow);
+}
+.cb-pin__img {
+  width: 100%;
+  max-height: 120px;
+  object-fit: cover;
+  border-radius: 6px;
+  margin-top: 6px;
+  display: block;
+  pointer-events: none;
+}
+.cb-pin__port {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--gold-brushed);
+  border: 2px solid var(--bg-obsidian);
+  cursor: crosshair;
+  opacity: 0.72;
+  touch-action: none;
+}
+.cb-pin__port:hover,
+.cb-pin__port:focus-visible {
+  opacity: 1;
+  transform: scale(1.2);
+}
+.cb-pin__port.is-top { top: -7px; left: 50%; margin-left: -7px; }
+.cb-pin__port.is-right { right: -7px; top: 50%; margin-top: -7px; }
+.cb-pin__port.is-bottom { bottom: -7px; left: 50%; margin-left: -7px; }
+.cb-pin__port.is-left { left: -7px; top: 50%; margin-top: -7px; }
+.cb-pin__resize {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  border-right: 3px solid var(--gold-brushed);
+  border-bottom: 3px solid var(--gold-brushed);
+  border-radius: 0 0 6px 0;
+  touch-action: none;
+}
+.cb-wires-svg {
+  z-index: 1;
+}
+.cb-wires-svg.is-elevated {
+  z-index: 4;
+}
+.cb-wire-midpoint {
+  cursor: grab;
+  touch-action: none;
+}
+.settings-group {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-card);
+}
+.settings-group__body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (min-width: 768px) {
+  .neural-node-card.is-drawer-offset {
+    inset-inline-start: min(360px, 36vw);
+  }
+}
+@media (max-width: 640px) {
+  .neural-topbar .chip {
+    white-space: nowrap;
+  }
+  .neural-node-card {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
+  }
+  .neural-node-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .neural-node-card__actions .btn-gold,
+  .neural-node-card__actions .chip {
+    white-space: nowrap;
+    min-height: 44px;
+    padding: 6px 12px;
+    flex: 0 0 auto;
+  }
+  .neural-node-card__actions select {
+    min-height: 44px;
+    max-width: 100%;
+    flex: 1 1 160px;
+  }
+}

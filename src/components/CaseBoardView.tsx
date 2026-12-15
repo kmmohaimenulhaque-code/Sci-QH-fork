@@ -4,6 +4,7 @@ import { tV08 } from "../lib/i18n-v08";
 import {
   addPinsWithDedupe,
   buildBoardSpatialGrid,
+  computePinPerimeterAnchor,
   exportCaseMarkdown,
   exportCaseZip,
   exportToObsidianCanvas,
@@ -112,6 +113,131 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     commitBoardUpdate((b) => ({ ...b, camera: { x: 0, y: 0, zoom: 0.75 } }));
   };
 
+  type DragSession =
+    | { kind: "pin"; pinId: string; startClientX: number; startClientY: number; origX: number; origY: number; moved: boolean; snapshot: CaseBoard }
+    | { kind: "resize"; pinId: string; startClientX: number; startClientY: number; origW: number; origH: number; moved: boolean; snapshot: CaseBoard }
+    | { kind: "pan"; startClientX: number; startClientY: number; origCamX: number; origCamY: number; moved: boolean; snapshot: CaseBoard }
+    | { kind: "wire-port"; fromPinId: string; startX: number; startY: number; curX: number; curY: number }
+    | { kind: "midpoint"; wireId: string; startClientX: number; startClientY: number; origOx: number; origOy: number; moved: boolean; snapshot: CaseBoard };
+
+  const dragRef = useRef<DragSession | null>(null);
+  const [draftWire, setDraftWire] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [hoveredWireId, setHoveredWireId] = useState<string | null>(null);
+
+  const clientToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
+    const rect = canvasWrapRef.current?.getBoundingClientRect();
+    if (!rect) return { x: clientX, y: clientY };
+    const z = activeBoard.camera.zoom || 1;
+    return {
+      x: (clientX - rect.left - 12 - activeBoard.camera.x) / z,
+      y: (clientY - rect.top - 12 - activeBoard.camera.y) / z,
+    };
+  };
+
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const mutateBoardLive = (updater: (cur: CaseBoard) => CaseBoard) => {
+    setBoards((prev) => prev.map((b) => (b.id === activeBoard.id ? updater(b) : b)));
+  };
+
+  const onCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const z = activeBoard.camera.zoom || 1;
+    if (d.kind === "pin") {
+      const dx = (e.clientX - d.startClientX) / z;
+      const dy = (e.clientY - d.startClientY) / z;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        pins: b.pins.map((pin) =>
+          pin.id === d.pinId ? { ...pin, x: Math.round(d.origX + dx), y: Math.round(d.origY + dy) } : pin,
+        ),
+      }));
+    } else if (d.kind === "resize") {
+      const dx = (e.clientX - d.startClientX) / z;
+      const dy = (e.clientY - d.startClientY) / z;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        pins: b.pins.map((pin) =>
+          pin.id === d.pinId
+            ? { ...pin, width: Math.max(160, Math.round(d.origW + dx)), height: Math.max(80, Math.round(d.origH + dy)) }
+            : pin,
+        ),
+      }));
+    } else if (d.kind === "pan") {
+      const dx = e.clientX - d.startClientX;
+      const dy = e.clientY - d.startClientY;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        camera: { ...b.camera, x: Math.round(d.origCamX + dx), y: Math.round(d.origCamY + dy) },
+      }));
+    } else if (d.kind === "wire-port") {
+      const wpt = clientToWorld(e.clientX, e.clientY);
+      d.curX = wpt.x;
+      d.curY = wpt.y;
+      setDraftWire({ x1: d.startX, y1: d.startY, x2: wpt.x, y2: wpt.y });
+    } else if (d.kind === "midpoint") {
+      const dx = (e.clientX - d.startClientX) / z;
+      const dy = (e.clientY - d.startClientY) / z;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) d.moved = true;
+      mutateBoardLive((b) => ({
+        ...b,
+        wires: b.wires.map((w) =>
+          w.id === d.wireId
+            ? { ...w, controlOffset: { x: Math.round(d.origOx + dx), y: Math.round(d.origOy + dy) } }
+            : w,
+        ),
+      }));
+    }
+  };
+
+  const onCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    dragRef.current = null;
+    try { (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    if (d.kind === "wire-port") {
+      setDraftWire(null);
+      const wpt = clientToWorld(e.clientX, e.clientY);
+      const hit = activeBoard.pins.find((pin) => {
+        if (pin.id === d.fromPinId) return false;
+        const pw = pin.width ?? 220;
+        const ph = pin.height ?? 116;
+        return wpt.x >= pin.x - 12 && wpt.x <= pin.x + pw + 12 && wpt.y >= pin.y - 12 && wpt.y <= pin.y + ph + 12;
+      });
+      if (hit) {
+        const safeHex = normalizeHex(wireHex) ?? "#d4af37";
+        commitBoardUpdate((b) => ({
+          ...b,
+          wires: [
+            ...b.wires,
+            {
+              id: `w-${Date.now()}`,
+              fromPinId: d.fromPinId,
+              toPinId: hit.id,
+              provenance: wireProv,
+              color: safeHex,
+              alpha: wireAlpha,
+              thickness: wireThick,
+              curve: wireCurve,
+              arrow: wireArrow,
+              label: wireLabel.trim() || undefined,
+            },
+          ],
+          updatedAt: new Date().toISOString(),
+        }));
+        setStatusMsg("Wire connected.");
+      }
+      return;
+    }
+    if (d.moved) {
+      setUndoStack((prev) => pushBoardUndoSnapshot(prev, d.snapshot));
+    }
+  };
+
   const toggleFullscreen = async () => {
     if (!fullscreen) {
       try {
@@ -188,7 +314,11 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
       setStatusMsg(budget.reason);
       return;
     }
-    const dataUrl = `data:${mime};base64,${btoa(String.fromCharCode(...buf.slice(0, 4096)))}`;
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 8192) {
+      bin += String.fromCharCode(...buf.subarray(i, i + 8192));
+    }
+    const dataUrl = `data:${mime};base64,${btoa(bin)}`;
     commitBoardUpdate((b) => {
       const res = addPinsWithDedupe(b, [
         {
@@ -390,7 +520,27 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
       {statusMsg && <p role="status" className="cb-status-msg">{statusMsg}</p>}
 
       {viewMode === "board" && (
-        <div className="cb-canvas-wrap" aria-label="Case Board 2D Pinboard">
+        <div
+          ref={canvasWrapRef}
+          className="cb-canvas-wrap"
+          aria-label="Case Board 2D Pinboard"
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest(".cb-pin, .cb-wire-midpoint, .cb-minimap")) return;
+            try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+            dragRef.current = {
+              kind: "pan",
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              origCamX: activeBoard.camera.x,
+              origCamY: activeBoard.camera.y,
+              moved: false,
+              snapshot: activeBoard,
+            };
+          }}
+          onPointerMove={onCanvasPointerMove}
+          onPointerUp={onCanvasPointerUp}
+          onPointerCancel={onCanvasPointerUp}
+        >
           <div
             className="cb-world"
             style={{
@@ -416,28 +566,123 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               </div>
             ))}
 
+            {filteredPins.map((pin: CasePin) => {
+              const pw = pin.width ?? 220;
+              const ph = pin.height ?? 116;
+              return (
+                <article
+                  key={pin.id}
+                  className={`cb-pin${pin.grade === "Da'if" ? " is-daif" : ""}${pin.kind === "classical-anchor" ? " is-anchor" : ""}${selectedPinId === pin.id ? " is-selected" : ""}`}
+                  style={{ left: pin.x, top: pin.y, width: pw, minHeight: ph }}
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest("button, a, input, select, .cb-pin__port, .cb-pin__resize")) return;
+                    e.stopPropagation();
+                    setSelectedPinId(pin.id);
+                    try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                    dragRef.current = {
+                      kind: "pin",
+                      pinId: pin.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origX: pin.x,
+                      origY: pin.y,
+                      moved: false,
+                      snapshot: activeBoard,
+                    };
+                  }}
+                  onClick={() => setSelectedPinId(pin.id)}
+                >
+                  <header className="cb-pin__head">
+                    <strong dir="auto">{pin.title}</strong>
+                    {pin.grade === "Da'if" && (
+                      <span className="cb-daif-badge">
+                        ! {tV08(lang, "gradeDaifStudy")}
+                      </span>
+                    )}
+                  </header>
+                  {!lodCollapsed && (
+                    <>
+                      {pin.subtitle && <small dir="auto" className="cb-pin__sub">{pin.subtitle}</small>}
+                      {pin.kind === "image" && pin.attachment?.dataUrl && (
+                        <img
+                          className="cb-pin__img"
+                          src={pin.attachment.dataUrl}
+                          alt={pin.altText || pin.title}
+                        />
+                      )}
+                      <p dir="auto" className="cb-pin__body">{pin.body}</p>
+                      {pin.isUnverifiedOffline && <small className="cb-offline-note">Offline preview · Tap to verify</small>}
+                    </>
+                  )}
+                  {(["top", "right", "bottom", "left"] as const).map((side) => (
+                    <button
+                      key={side}
+                      type="button"
+                      className={`cb-pin__port is-${side}`}
+                      aria-label={`Drag wire from ${pin.title} (${side})`}
+                      title="Drag to connect wire"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                        const sx = side === "left" ? pin.x : side === "right" ? pin.x + pw : pin.x + pw / 2;
+                        const sy = side === "top" ? pin.y : side === "bottom" ? pin.y + ph : pin.y + ph / 2;
+                        dragRef.current = { kind: "wire-port", fromPinId: pin.id, startX: sx, startY: sy, curX: sx, curY: sy };
+                        setDraftWire({ x1: sx, y1: sy, x2: sx, y2: sy });
+                      }}
+                    />
+                  ))}
+                  <div
+                    role="separator"
+                    aria-label={`Resize ${pin.title}`}
+                    title="Drag to resize pin"
+                    className="cb-pin__resize"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                      dragRef.current = {
+                        kind: "resize",
+                        pinId: pin.id,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        origW: pw,
+                        origH: ph,
+                        moved: false,
+                        snapshot: activeBoard,
+                      };
+                    }}
+                  />
+                </article>
+              );
+            })}
+
             <svg
               width={2400}
               height={1600}
-              className="cb-wires-svg"
+              className={`cb-wires-svg${hoveredWireId || selectedWireId || draftWire ? " is-elevated" : ""}`}
               aria-hidden="true"
             >
               {filteredWires.map((w) => {
                 const a = activeBoard.pins.find((p) => p.id === w.fromPinId);
                 const b = activeBoard.pins.find((p) => p.id === w.toPinId);
                 if (!a || !b) return null;
-                const x1 = a.x + 110;
-                const y1 = a.y + 48;
-                const x2 = b.x + 110;
-                const y2 = b.y + 48;
-                const mx = (x1 + x2) / 2;
-                const my = (y1 + y2) / 2;
+                const { x1, y1, x2, y2 } = computePinPerimeterAnchor(a, b);
+                const ox = w.controlOffset?.x ?? 0;
+                const oy = w.controlOffset?.y ?? -36;
+                const cx = (x1 + x2) / 2 + ox;
+                const cy = (y1 + y2) / 2 + oy;
                 const useStraight = straightFastPath || w.curve === "straight";
-                const d = useStraight ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} Q ${mx} ${my - 36} ${x2} ${y2}`;
+                const d = useStraight ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
                 return (
-                  <g key={w.id} opacity={w.alpha} onClick={() => setSelectedWireId(w.id)} style={{ pointerEvents: "auto" }}>
+                  <g
+                    key={w.id}
+                    opacity={w.alpha}
+                    onPointerEnter={() => setHoveredWireId(w.id)}
+                    onPointerLeave={() => setHoveredWireId(null)}
+                    onClick={() => setSelectedWireId(w.id)}
+                    style={{ pointerEvents: "auto", cursor: "pointer" }}
+                  >
                     {needsWireHalo(w.color, "#111827") && (
-                      <path d={d} stroke="rgba(255,255,255,0.55)" strokeWidth={w.thickness + 2} fill="none" />
+                      <path d={d} stroke="rgba(255,255,255,0.65)" strokeWidth={w.thickness + 3} fill="none" />
                     )}
                     {w.provenance === "fact" ? (
                       <>
@@ -453,8 +698,32 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                         fill="none"
                       />
                     )}
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={7}
+                      fill={w.color}
+                      stroke="var(--bg-obsidian)"
+                      strokeWidth={2}
+                      className="cb-wire-midpoint"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setSelectedWireId(w.id);
+                        try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                        dragRef.current = {
+                          kind: "midpoint",
+                          wireId: w.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origOx: ox,
+                          origOy: oy,
+                          moved: false,
+                          snapshot: activeBoard,
+                        };
+                      }}
+                    />
                     {activeBoard.camera.zoom >= LOD_COLLAPSE_ZOOM && (
-                      <text x={mx} y={my - 6} fontSize={11} className="cb-wire-label" textAnchor="middle">
+                      <text x={cx} y={cy - 12} fontSize={11} className="cb-wire-label" textAnchor="middle">
                         {w.provenance === "personal" ? `[${tV08(lang, "userWireBadge")}] ` : ""}
                         {w.label || ""}
                       </text>
@@ -462,32 +731,18 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                   </g>
                 );
               })}
+              {draftWire && (
+                <line
+                  x1={draftWire.x1}
+                  y1={draftWire.y1}
+                  x2={draftWire.x2}
+                  y2={draftWire.y2}
+                  stroke={normalizeHex(wireHex) ?? "#d4af37"}
+                  strokeWidth={2.5}
+                  strokeDasharray="6 4"
+                />
+              )}
             </svg>
-
-            {filteredPins.map((pin: CasePin) => (
-              <article
-                key={pin.id}
-                className={`cb-pin${pin.grade === "Da'if" ? " is-daif" : ""}${pin.kind === "classical-anchor" ? " is-anchor" : ""}`}
-                style={{ left: pin.x, top: pin.y }}
-                onClick={() => setSelectedPinId(pin.id)}
-              >
-                <header className="cb-pin__head">
-                  <strong dir="auto">{pin.title}</strong>
-                  {pin.grade === "Da'if" && (
-                    <span className="cb-daif-badge">
-                      ! {tV08(lang, "gradeDaifStudy")}
-                    </span>
-                  )}
-                </header>
-                {!lodCollapsed && (
-                  <>
-                    {pin.subtitle && <small dir="auto" className="cb-pin__sub">{pin.subtitle}</small>}
-                    <p dir="auto" className="cb-pin__body">{pin.body}</p>
-                    {pin.isUnverifiedOffline && <small className="cb-offline-note">Offline preview · Tap to verify</small>}
-                  </>
-                )}
-              </article>
-            ))}
           </div>
 
           {showMinimap && (

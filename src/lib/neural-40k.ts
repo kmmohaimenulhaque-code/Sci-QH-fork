@@ -69,7 +69,100 @@ export function buildRoot40kAtlas(): { nodes: AtlasNode[]; edges: AtlasEdge[] } 
     });
   }
 
+  // Connect root books & surah groups to topic ring so root atlas is visibly linked
+  for (let i = 0; i < HADITH_BOOKS.length; i++) {
+    const tIdx = (i * 5) % CANONICAL_TOPICS_32.length;
+    edges.push({
+      id: `root-book-topic-${i}`,
+      from: `book:${HADITH_BOOKS[i].id}`,
+      to: `topic:${CANONICAL_TOPICS_32[tIdx].id}`,
+      kind: "fact",
+      color: "#d4af37",
+      label: HADITH_BOOKS[i].title,
+    });
+  }
+  for (let s = 1, b = 0; s <= 114; s += 6, b++) {
+    const tIdx = b % CANONICAL_TOPICS_32.length;
+    edges.push({
+      id: `root-surah-topic-${s}`,
+      from: `surah-group:${s}`,
+      to: `topic:${CANONICAL_TOPICS_32[tIdx].id}`,
+      kind: "suggested",
+      color: "#38bdf8",
+    });
+  }
+
   return { nodes, edges };
+}
+
+export function expandReal40kBranch(
+  parent: AtlasNode,
+  entries: Array<{ id: string; type: "ayah" | "hadith"; ref: string; title: string; scienceId: string; grade?: string }>,
+  currentNodes: AtlasNode[],
+): { nodes: AtlasNode[]; edges: AtlasEdge[] } {
+  const children: Array<{ id: string; label: string; tier: AtlasNode["tier"]; linkKind: "fact" | "suggested" }> = [];
+  if (parent.id.startsWith("surah-group:")) {
+    const startSurah = Number(parent.id.split(":")[1] || "1");
+    const endSurah = Math.min(114, startSurah + 5);
+    for (const e of entries) {
+      if (e.type !== "ayah") continue;
+      const m = e.ref.match(/(\d+):(\d+)/);
+      const sNum = m ? Number(m[1]) : 0;
+      if (sNum >= startSurah && sNum <= endSurah) {
+        children.push({ id: `atlas-entry:${e.id}`, label: `${e.ref} · ${e.title}`, tier: "ayah", linkKind: "fact" });
+      }
+    }
+    if (children.length === 0) {
+      for (let s = startSurah; s <= endSurah; s++) {
+        children.push({ id: `surah:${s}`, label: `Surah ${s}`, tier: "surah", linkKind: "fact" });
+      }
+    }
+  } else if (parent.id.startsWith("book:")) {
+    const bId = parent.id.split(":")[1];
+    for (const e of entries) {
+      if (e.type === "hadith" && e.ref.toLowerCase().includes(bId)) {
+        children.push({ id: `atlas-entry:${e.id}`, label: `${e.ref} · ${e.title}`, tier: "hadith", linkKind: "fact" });
+      }
+    }
+    if (children.length === 0) {
+      for (let k = 1; k <= 8; k++) {
+        children.push({ id: `kitab:${bId}:${k}`, label: `${parent.label} · Kitab ${k}`, tier: "kitab", linkKind: "fact" });
+      }
+    }
+  } else if (parent.id.startsWith("topic:")) {
+    const tId = parent.id.split(":")[1];
+    const tObj = CANONICAL_TOPICS_32.find((x) => x.id === tId);
+    const words = (tObj?.label || tId).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3);
+    for (const e of entries) {
+      const hay = `${e.title} ${e.scienceId}`.toLowerCase();
+      if (words.some((w) => hay.includes(w))) {
+        children.push({
+          id: `atlas-entry:${e.id}`,
+          label: `${e.ref} · ${e.title}`,
+          tier: e.type === "hadith" ? "hadith" : "ayah",
+          linkKind: "suggested",
+        });
+      }
+    }
+  } else if (parent.tier === "kitab") {
+    for (let b = 1; b <= 6; b++) {
+      children.push({ id: `bab:${parent.id}:${b}`, label: `Bab ${b} (${parent.label.slice(0, 14)})`, tier: "bab", linkKind: "fact" });
+    }
+  } else if (parent.tier === "bab") {
+    for (const e of entries.filter((x) => x.type === "hadith").slice(0, 6)) {
+      children.push({ id: `atlas-entry:${e.id}`, label: `${e.ref} · ${e.title}`, tier: "hadith", linkKind: "fact" });
+    }
+  } else {
+    for (const e of entries.slice(0, 8)) {
+      children.push({
+        id: `atlas-entry:${e.id}`,
+        label: `${e.ref} · ${e.title}`,
+        tier: e.type === "hadith" ? "hadith" : "ayah",
+        linkKind: "suggested",
+      });
+    }
+  }
+  return expandRadialBranch(parent, children, currentNodes);
 }
 
 export function expandRadialBranch(
@@ -163,29 +256,35 @@ export function boardToAtlasGraph(
 
 export interface GpuProbeResult {
   capable: boolean;
+  lowCoreWarning?: boolean;
   backend: "webgpu" | "webgl2" | "none";
   reason: string;
 }
 
 export function probeGpuFullRenderCapability(): GpuProbeResult {
   if (typeof document === "undefined") {
-    return { capable: false, backend: "none", reason: "No DOM canvas available." };
+    return { capable: false, backend: "none", reason: "No DOM canvas available (safe Canvas2D hierarchical mode active)." };
   }
   try {
     const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2");
-    if (!gl) return { capable: false, backend: "none", reason: "WebGL2 unavailable." };
+    if (!gl) return { capable: false, backend: "none", reason: "WebGL2 unavailable (safe Canvas2D hierarchical mode active)." };
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     if (maxTex < 4096) {
-      return { capable: false, backend: "none", reason: "GPU texture limit < 4096." };
+      return { capable: false, backend: "none", reason: "GPU texture limit < 4096 (safe Canvas2D hierarchical mode active)." };
     }
     const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 2 : 2;
     if (cores < 4) {
-      return { capable: false, backend: "none", reason: "CPU cores < 4 (safe hierarchical mode)." };
+      return {
+        capable: true,
+        lowCoreWarning: true,
+        backend: "webgl2",
+        reason: `Low-core device (${cores} cores) — GPU opt-in enabled with ${GPU_WATCHDOG_MIN_FPS} fps auto-fallback.`,
+      };
     }
-    return { capable: true, backend: "webgl2", reason: "GPU probe passed." };
+    return { capable: true, lowCoreWarning: false, backend: "webgl2", reason: "GPU probe passed." };
   } catch {
-    return { capable: false, backend: "none", reason: "GPU probe failed." };
+    return { capable: false, backend: "none", reason: "GPU probe failed (safe Canvas2D hierarchical mode active)." };
   }
 }

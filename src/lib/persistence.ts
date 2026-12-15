@@ -32,6 +32,9 @@ export interface PersistedFilterState {
   langOnly: boolean;
   wireColors: string[];
   boardStatus: "all" | "pinned" | "unpinned";
+  searchType?: "all" | "ayah" | "hadith";
+  ayahByAyahSort?: boolean;
+  searchOnlyGems?: boolean;
 }
 
 export interface PersistedMapState {
@@ -114,6 +117,9 @@ export function createDefaultSettings(): PersistedSettingsState {
       langOnly: false,
       wireColors: [],
       boardStatus: "all",
+      searchType: "all",
+      ayahByAyahSort: false,
+      searchOnlyGems: false,
     },
     updater: {
       lastCheckedAt: null,
