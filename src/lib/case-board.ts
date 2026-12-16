@@ -1101,3 +1101,31 @@ export function pinToSelectedBoard(
     skippedDuplicates,
   };
 }
+
+export const DEFAULT_WIRE_COLOR = "#d4af37";
+
+export function updateWireColor(board: CaseBoard, wireId: string, rawHex: string): CaseBoard {
+  const safeHex = normalizeHex(rawHex);
+  if (!safeHex) return board;
+  return {
+    ...board,
+    wires: board.wires.map((w) => (w.id === wireId ? { ...w, color: safeHex } : w)),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function renameWire(board: CaseBoard, wireId: string, rawName: string): CaseBoard {
+  const cleaned = rawName.trim();
+  return {
+    ...board,
+    wires: board.wires.map((w) => (w.id === wireId ? { ...w, label: cleaned ? cleaned : undefined } : w)),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function truncateWireLabel(label: string | undefined, maxLen = 22): string {
+  const cleaned = (label || "").trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}

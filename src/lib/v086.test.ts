@@ -82,16 +82,16 @@ describe("v0.8.6 Case Board Fullscreen & FAB Sheet Scrolling", () => {
   });
 
   it("version086BumpEverywhere", () => {
-    expect(APP_VERSION).toBe("0.8.6");
+    expect(APP_VERSION).toBe("0.8.7");
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-    expect(pkg.version).toBe("0.8.6");
+    expect(pkg.version).toBe("0.8.7");
     const tauriConf = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.conf.json"), "utf8"));
-    expect(tauriConf.version).toBe("0.8.6");
+    expect(tauriConf.version).toBe("0.8.7");
     const cargo = fs.readFileSync(path.join(ROOT, "src-tauri/Cargo.toml"), "utf8");
-    expect(cargo).toContain('version = "0.8.6"');
+    expect(cargo).toContain('version = "0.8.7"');
     const sw = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
-    expect(sw).toContain("sci-qh-shell-v2-0.8.6");
-    expect(sw).toContain("sci-qh-runtime-v2-0.8.6");
+    expect(sw).toContain("sci-qh-shell-v2-0.8.7");
+    expect(sw).toContain("sci-qh-runtime-v2-0.8.7");
   });
 
   it("fullscreenHudButtonAlwaysVisible", () => {

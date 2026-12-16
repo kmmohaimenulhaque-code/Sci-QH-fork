@@ -2,6 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { LangCode } from "../lib/i18n";
 import { tV08 } from "../lib/i18n-v08";
 import {
+  DEFAULT_WIRE_COLOR,
+  updateWireColor,
+  renameWire,
+  truncateWireLabel,
   addPinsWithDedupe,
   buildBoardSpatialGrid,
   computeParallelWireOffsets,
@@ -68,7 +72,16 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const [searchBoard, setSearchBoard] = useState("");
   const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
-  const [wireColorFilter, setWireColorFilter] = useState<string | null>(null);
+  const wireNameInputRef = useRef<HTMLInputElement | null>(null);
+  const [wireEditSession, setWireEditSession] = useState<{
+    wireId: string;
+    origColor: string;
+    origLabel?: string;
+    hexInput: string;
+    hexError: string | null;
+    snapshot: CaseBoard;
+    dirty: boolean;
+  } | null>(null);
   const [showMinimap, setShowMinimap] = useState(false);
   const [gridSnap, setGridSnap] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
@@ -403,9 +416,49 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     setContextMenu(null);
   };
 
+  const selectWire = (wire: CaseString) => {
+    if (wireEditSession && wireEditSession.wireId !== wire.id && wireEditSession.dirty) {
+      setUndoStack((st) => pushBoardUndoSnapshot(st, wireEditSession.snapshot, "Edit wire"));
+    }
+    setSelectedWireId(wire.id);
+    setSelectedPinId(null);
+    setWireEditSession({
+      wireId: wire.id,
+      origColor: wire.color,
+      origLabel: wire.label,
+      hexInput: normalizeHex(wire.color) ?? DEFAULT_WIRE_COLOR,
+      hexError: null,
+      snapshot: activeBoard,
+      dirty: false,
+    });
+  };
+
+  const commitWireEditSession = (closeAfter = false) => {
+    if (wireEditSession?.dirty) {
+      setUndoStack((st) => pushBoardUndoSnapshot(st, wireEditSession.snapshot, "Edit wire"));
+      setWireEditSession((cur) => (cur ? { ...cur, dirty: false, snapshot: activeBoard } : null));
+    }
+    if (closeAfter) {
+      setSelectedWireId(null);
+      setWireEditSession(null);
+    }
+  };
+
+  const cancelWireEditSession = () => {
+    if (wireEditSession?.dirty) {
+      const snap = wireEditSession.snapshot;
+      mutateBoardLive(() => snap);
+    }
+    setSelectedWireId(null);
+    setWireEditSession(null);
+  };
+
   const handleDeleteWire = (wireId: string) => {
     commitBoardUpdate((b) => deleteWireAtomic(b, wireId), "Delete wire");
-    if (selectedWireId === wireId) setSelectedWireId(null);
+    if (selectedWireId === wireId) {
+      setSelectedWireId(null);
+      setWireEditSession(null);
+    }
     setToastMsg("Wire deleted.");
   };
 
@@ -420,7 +473,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         if (boardSwitcherOpen) { setBoardSwitcherOpen(false); return; }
         if (fabOpen) { setFabOpen(false); return; }
         if (connectSourcePinId) { setConnectSourcePinId(null); return; }
-        if (selectedWireId) { setSelectedWireId(null); return; }
+        if (selectedWireId) { cancelWireEditSession(); return; }
         if (selectedPinId) { setSelectedPinId(null); return; }
         if (fullscreen || cssFullscreen || document.fullscreenElement) {
           void exitFullscreenNow();
@@ -695,17 +748,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     });
   }, [activeBoard.pins, visiblePinIds, searchBoard]);
 
-  const filteredWires = useMemo(() => {
-    return activeBoard.wires.filter((w) => (!wireColorFilter ? true : w.color === wireColorFilter));
-  }, [activeBoard.wires, wireColorFilter]);
-
-  const parallelOffsets = useMemo(() => computeParallelWireOffsets(filteredWires), [filteredWires]);
-
-  const wireSwatches = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const w of activeBoard.wires) counts.set(w.color, (counts.get(w.color) ?? 0) + 1);
-    return [...counts.entries()];
-  }, [activeBoard.wires]);
+  const parallelOffsets = useMemo(() => computeParallelWireOffsets(activeBoard.wires), [activeBoard.wires]);
 
   const aiSuggestions = useMemo(
     () => suggestLocalWireConnections(activeBoard, aiOptIn),
@@ -719,12 +762,12 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
 
   const gpuProbe = useMemo(() => probeGpuFullRenderCapability(), []);
   const lodCollapsed = activeBoard.camera.zoom < LOD_COLLAPSE_ZOOM;
-  const straightFastPath = shouldUseStraightWireFastPath(filteredWires.length, activeBoard.camera.zoom);
+  const straightFastPath = shouldUseStraightWireFastPath(activeBoard.wires.length, activeBoard.camera.zoom);
   const contrastWarning = needsWireHalo(wireHex, "#111827");
 
   const activeWireId = selectedWireId || hoveredWireId;
-  const inactiveWires = filteredWires.filter((w) => w.id !== activeWireId);
-  const overlayWire = filteredWires.find((w) => w.id === activeWireId) ?? null;
+  const inactiveWires = activeBoard.wires.filter((w) => w.id !== activeWireId);
+  const overlayWire = activeBoard.wires.find((w) => w.id === activeWireId) ?? null;
   const selectedPin = activeBoard.pins.find((p) => p.id === selectedPinId) ?? null;
   const selectedWire = activeBoard.wires.find((w) => w.id === selectedWireId) ?? null;
   const undoLabel = peekUndoLabel(undoStack);
@@ -743,28 +786,46 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     const useStraight = straightFastPath || w.curve === "straight";
     const d = useStraight ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
     const trimmedLabel = w.label?.trim() || "";
+    const shortLabel = truncateWireLabel(trimmedLabel, 22);
+    const isSelected = selectedWireId === w.id;
+    const hitStrokeWidth = Math.max(28, Math.round(28 / Math.max(0.5, activeBoard.camera.zoom)));
     const showLabelText =
       activeBoard.camera.zoom >= LOD_COLLAPSE_ZOOM &&
-      (trimmedLabel.length > 0 || (isOverlay && w.provenance === "personal"));
+      (shortLabel.length > 0 || (isOverlay && w.provenance === "personal"));
     const displayLabel = isOverlay && w.provenance === "personal"
-      ? `${trimmedLabel ? `${trimmedLabel} · ` : ""}${tV08(lang, "userWireBadge")}`
-      : trimmedLabel;
+      ? `${shortLabel ? `${shortLabel} · ` : ""}${tV08(lang, "userWireBadge")}`
+      : shortLabel;
 
     return (
       <g
         key={w.id}
+        className={`cb-wire-group${isSelected ? " is-selected" : ""}`}
         opacity={w.alpha}
+        tabIndex={0}
+        role="button"
+        aria-label={trimmedLabel ? `Wire: ${trimmedLabel}` : `Wire between ${a.title} and ${b.title}`}
+        aria-pressed={isSelected}
         onPointerEnter={() => setHoveredWireId(w.id)}
         onPointerLeave={() => setHoveredWireId((cur) => (cur === w.id ? null : cur))}
         onClick={(e) => {
           e.stopPropagation();
-          setSelectedWireId(w.id);
-          setSelectedPinId(null);
+          selectWire(w);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            selectWire(w);
+            window.setTimeout(() => wireNameInputRef.current?.focus(), 0);
+          }
         }}
         style={{ cursor: "pointer" }}
       >
-        {/* 16px transparent hit-path */}
-        <path d={d} stroke="transparent" strokeWidth={16} fill="none" style={{ pointerEvents: "stroke" }} />
+        {/* >=28px transparent finger-friendly hit-path */}
+        <path d={d} className="cb-wire-hit" stroke="transparent" strokeWidth={hitStrokeWidth} fill="none" style={{ pointerEvents: "stroke" }} />
+        {isSelected && (
+          <path d={d} className="cb-wire-selected-halo" stroke="var(--gold-champagne)" strokeWidth={w.thickness + 6} opacity={0.45} fill="none" />
+        )}
         {needsWireHalo(w.color, "#111827") && (
           <path d={d} stroke="rgba(255,255,255,0.65)" strokeWidth={w.thickness + 3} fill="none" />
         )}
@@ -793,7 +854,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
           style={{ pointerEvents: "auto" }}
           onPointerDown={(e) => {
             e.stopPropagation();
-            setSelectedWireId(w.id);
+            selectWire(w);
             try { canvasWrapRef.current?.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
             dragRef.current = {
               kind: "midpoint",
@@ -815,6 +876,8 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               width={Math.max(72, displayLabel.length * 7.6 + 20)}
               height={20}
               rx={6}
+              stroke={w.color}
+              strokeWidth={1.2}
               className="cb-wire-pill"
             />
             <text x={0} y={2} fontSize={11} className="cb-wire-label" textAnchor="middle">
@@ -947,23 +1010,11 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
         </div>
       )}
 
-      <div className="filter-chips">
-        <span>{tV08(lang, "wireColor")}:</span>
-        <button type="button" className="cb-chip" onClick={() => setWireColorFilter(null)} aria-pressed={wireColorFilter === null}>
-          All ({activeBoard.wires.length})
-        </button>
-        {wireSwatches.map(([hex, cnt]) => (
-          <button key={hex} type="button" className="cb-chip" onClick={() => setWireColorFilter(hex === wireColorFilter ? null : hex)} aria-pressed={wireColorFilter === hex}>
-            <span className="cb-swatch" style={{ background: hex }} />
-            {hex} ({cnt})
-          </button>
-        ))}
-        {connectSourcePinId && (
-          <span className="cb-status-msg" role="status">
-            Click another pin to connect wire (Esc to cancel)
-          </span>
-        )}
-      </div>
+      {connectSourcePinId && (
+        <p className="cb-status-msg" role="status">
+          Click another pin to connect wire (Esc to cancel)
+        </p>
+      )}
 
       {statusMsg && <p role="status" className="cb-status-msg">{statusMsg}</p>}
 
@@ -984,7 +1035,7 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             setContextMenu(null);
             setBoardSwitcherOpen(false);
             setSelectedPinId(null);
-            setSelectedWireId(null);
+            if (selectedWireId) commitWireEditSession(true);
             try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
             dragRef.current = {
               kind: "pan",
@@ -1258,33 +1309,110 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             </aside>
           )}
 
-          {/* Selected Wire Inspector Pill */}
+          {/* Selected Wire Inspector (Full Color Picker + Hex + Individual Naming) */}
           {selectedWire && (
-            <div className="cb-wire-inspector" role="region" aria-label="Wire Inspector" onPointerDown={(e) => e.stopPropagation()}>
+            <div
+              className="cb-wire-inspector"
+              role="region"
+              aria-label="Wire Inspector"
+              onPointerDown={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchMove={(e) => e.stopPropagation()}
+            >
               <input
+                ref={wireNameInputRef}
                 type="text"
-                aria-label="Wire label"
-                placeholder="Wire label..."
+                className="cb-wire-inspector__name"
+                aria-label="Wire name"
+                placeholder="Name this wire..."
                 value={selectedWire.label || ""}
                 onChange={(e) => {
                   const val = e.target.value;
+                  setWireEditSession((cur) =>
+                    cur && cur.wireId === selectedWire.id ? { ...cur, dirty: true } : cur,
+                  );
                   mutateBoardLive((b) => ({
                     ...b,
                     wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, label: val || undefined } : w)),
                   }));
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    mutateBoardLive((b) => renameWire(b, selectedWire.id, selectedWire.label || ""));
+                    commitWireEditSession(true);
+                  }
+                }}
+                onBlur={() => {
+                  mutateBoardLive((b) => renameWire(b, selectedWire.id, selectedWire.label || ""));
+                  commitWireEditSession(false);
+                }}
               />
-              <input
-                type="color"
-                aria-label="Wire colour"
-                value={normalizeHex(selectedWire.color) ?? "#d4af37"}
-                onChange={(e) =>
-                  commitBoardUpdate(
-                    (b) => ({ ...b, wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, color: e.target.value } : w)) }),
-                    "Recolor wire",
-                  )
-                }
-              />
+              <label className="cb-wire-inspector__color-group">
+                <input
+                  type="color"
+                  className="cb-wire-inspector__picker"
+                  aria-label="Wire color picker"
+                  value={normalizeHex(selectedWire.color) ?? DEFAULT_WIRE_COLOR}
+                  onChange={(e) => {
+                    const nextHex = normalizeHex(e.target.value) ?? DEFAULT_WIRE_COLOR;
+                    setWireEditSession((cur) =>
+                      cur && cur.wireId === selectedWire.id ? { ...cur, hexInput: nextHex, hexError: null, dirty: true } : cur,
+                    );
+                    mutateBoardLive((b) => updateWireColor(b, selectedWire.id, nextHex));
+                  }}
+                  onBlur={() => commitWireEditSession(false)}
+                />
+                <input
+                  type="text"
+                  className="cb-wire-inspector__hex"
+                  aria-label="Wire hex color"
+                  placeholder="#d4af37"
+                  value={
+                    wireEditSession?.wireId === selectedWire.id
+                      ? wireEditSession.hexInput
+                      : (normalizeHex(selectedWire.color) ?? DEFAULT_WIRE_COLOR)
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const parsed = normalizeHex(raw);
+                    setWireEditSession((cur) =>
+                      cur && cur.wireId === selectedWire.id
+                        ? { ...cur, hexInput: raw, hexError: parsed ? null : "Use #RRGGBB hex", dirty: cur.dirty || Boolean(parsed) }
+                        : cur,
+                    );
+                    if (parsed) {
+                      mutateBoardLive((b) => updateWireColor(b, selectedWire.id, parsed));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitWireEditSession(false);
+                    }
+                  }}
+                  onBlur={() => commitWireEditSession(false)}
+                />
+              </label>
+              {wireEditSession?.wireId === selectedWire.id && wireEditSession.hexError && (
+                <small role="alert" className="cb-wire-inspector__error">{wireEditSession.hexError}</small>
+              )}
+              <button
+                type="button"
+                className="cb-btn"
+                onClick={() => {
+                  setWireEditSession((cur) =>
+                    cur && cur.wireId === selectedWire.id
+                      ? { ...cur, hexInput: DEFAULT_WIRE_COLOR, hexError: null, dirty: true }
+                      : cur,
+                  );
+                  mutateBoardLive((b) => updateWireColor(b, selectedWire.id, DEFAULT_WIRE_COLOR));
+                  commitWireEditSession(false);
+                }}
+              >
+                Reset Color
+              </button>
               <button
                 type="button"
                 className="cb-btn"
@@ -1302,20 +1430,11 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               >
                 {selectedWire.curve === "curved" ? "Curved" : "Straight"}
               </button>
-              <button
-                type="button"
-                className="cb-btn"
-                onClick={() =>
-                  commitBoardUpdate(
-                    (b) => ({
-                      ...b,
-                      wires: b.wires.map((w) => (w.id === selectedWire.id ? { ...w, controlOffset: undefined } : w)),
-                    }),
-                    "Reset wire bend",
-                  )
-                }
-              >
-                Reset
+              <button type="button" className="cb-btn" onClick={() => commitWireEditSession(true)}>
+                Done
+              </button>
+              <button type="button" className="cb-btn" onClick={cancelWireEditSession}>
+                Cancel
               </button>
               <button type="button" className="cb-btn cb-btn--danger" onClick={() => handleDeleteWire(selectedWire.id)}>
                 Delete Wire
@@ -1619,9 +1738,9 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               </li>
             ))}
           </ul>
-          <h3>Wires ({filteredWires.length})</h3>
+          <h3>Wires ({activeBoard.wires.length})</h3>
           <ul>
-            {filteredWires.map((w) => {
+            {activeBoard.wires.map((w) => {
               const fromTitle = activeBoard.pins.find((p) => p.id === w.fromPinId)?.title ?? "Pin";
               const toTitle = activeBoard.pins.find((p) => p.id === w.toPinId)?.title ?? "Pin";
               return (

@@ -2268,25 +2268,65 @@ select:disabled {
   top: 12px;
   inset-inline-start: 50%;
   transform: translateX(-50%);
-  z-index: 55;
+  z-index: 65;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
-  padding: 6px 10px;
+  padding: 8px 10px;
   border-radius: 12px;
   background: var(--bg-card);
   border: 1px solid var(--border-hairline-strong);
   box-shadow: var(--shadow-card);
-  max-width: calc(100% - 24px);
+  width: min(560px, calc(100% - 24px));
+  max-height: calc(100dvh - var(--cb-bottom-offset) - 88px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  box-sizing: border-box;
 }
-.cb-wire-inspector input[type="text"] {
-  min-height: 36px;
-  padding: 4px 8px;
-  border-radius: 6px;
+.cb-shell.is-fullscreen .cb-wire-inspector,
+.cb-shell:fullscreen .cb-wire-inspector {
+  z-index: 132;
+}
+.cb-wire-inspector__name {
+  flex: 1 1 160px;
+  min-width: 120px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 8px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-inset);
   color: var(--ivory-primary);
+}
+.cb-wire-inspector__color-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cb-wire-inspector__picker {
+  width: 44px;
+  height: 44px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-inset);
+  cursor: pointer;
+}
+.cb-wire-inspector__hex {
+  width: 96px;
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-inset);
+  color: var(--ivory-primary);
+  font-family: monospace;
+}
+.cb-wire-inspector__error {
+  color: #fca5a5;
+  font-size: 0.78rem;
+  flex-basis: 100%;
 }
 .cb-btn--danger,
 .cb-context-menu .is-danger {

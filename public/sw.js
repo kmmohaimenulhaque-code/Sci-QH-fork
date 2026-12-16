@@ -3,8 +3,8 @@
    - Versioned packs & shards: cache-first for instant offline performance.
    - Rejects HTML-instead-of-JSON (looksLikeHtml) before cache.put().
    - Quran text is never cached here — it lives in IndexedDB via Content Sync. */
-const SHELL_CACHE = "sci-qh-shell-v2-0.8.6";
-const RUNTIME_CACHE = "sci-qh-runtime-v2-0.8.6";
+const SHELL_CACHE = "sci-qh-shell-v2-0.8.7";
+const RUNTIME_CACHE = "sci-qh-runtime-v2-0.8.7";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 function looksLikeHtmlStart(text) {
