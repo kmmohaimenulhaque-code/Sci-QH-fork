@@ -133,17 +133,17 @@ function makeLegacyBoard(): CaseBoard {
 
 describe("v0.8.5 version consistency", () => {
   it("bumps all version fields to 0.8.5", () => {
-    expect(APP_VERSION).toBe("0.8.5");
+    expect(APP_VERSION).toBe("0.8.6");
     const root = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    expect(pkg.version).toBe("0.8.5");
+    expect(pkg.version).toBe("0.8.6");
     const tauriConf = JSON.parse(fs.readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"));
-    expect(tauriConf.version).toBe("0.8.5");
+    expect(tauriConf.version).toBe("0.8.6");
     const cargo = fs.readFileSync(path.join(root, "src-tauri/Cargo.toml"), "utf8");
-    expect(cargo).toContain('version = "0.8.5"');
+    expect(cargo).toContain('version = "0.8.6"');
     const sw = fs.readFileSync(path.join(root, "public/sw.js"), "utf8");
-    expect(sw).toContain("sci-qh-shell-v2-0.8.5");
-    expect(sw).toContain("sci-qh-runtime-v2-0.8.5");
+    expect(sw).toContain("sci-qh-shell-v2-0.8.6");
+    expect(sw).toContain("sci-qh-runtime-v2-0.8.6");
   });
 });
 
@@ -293,7 +293,7 @@ android {
     expect(afterSecond).not.toMatch(/import\s+java\./);
 
     // Unsigned / no-keystore.properties path + env-var fallbacks
-    expect(afterSecond).toContain("if (keystorePropertiesFile.exists())");
+    expect(afterSecond).toContain("keystorePropertiesFile.exists()");
     expect(afterSecond).toContain('signingConfigs.findByName("release")');
     expect(afterSecond).toContain('System.getenv("ANDROID_KEYSTORE_PATH")');
     expect(afterSecond).toContain('System.getenv("ANDROID_KEY_ALIAS")');

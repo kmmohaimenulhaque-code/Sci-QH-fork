@@ -62,6 +62,8 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
   const [boards, setBoards] = useState<CaseBoard[]>(() => loadCaseBoards(starterDefaults));
   const [viewMode, setViewMode] = useState<"board" | "map" | "list">(initialView);
   const [fullscreen, setFullscreen] = useState(false);
+  const [cssFullscreen, setCssFullscreen] = useState(false);
+  const sheetBodyRef = useRef<HTMLDivElement | null>(null);
   const [undoStack, setUndoStack] = useState<BoardDeltaStack>({ past: [], future: [] });
   const [searchBoard, setSearchBoard] = useState("");
   const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
@@ -413,16 +415,25 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
       const tag = (e.target as HTMLElement | null)?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "Escape") {
-        setFabOpen(false);
-        setContextMenu(null);
-        setBoardSwitcherOpen(false);
-        setEditingPin(null);
-        setConnectSourcePinId(null);
-        setSelectedPinId(null);
-        setSelectedWireId(null);
+        if (editingPin) { setEditingPin(null); return; }
+        if (contextMenu) { setContextMenu(null); return; }
+        if (boardSwitcherOpen) { setBoardSwitcherOpen(false); return; }
+        if (fabOpen) { setFabOpen(false); return; }
+        if (connectSourcePinId) { setConnectSourcePinId(null); return; }
+        if (selectedWireId) { setSelectedWireId(null); return; }
+        if (selectedPinId) { setSelectedPinId(null); return; }
+        if (fullscreen || cssFullscreen || document.fullscreenElement) {
+          void exitFullscreenNow();
+        }
         return;
       }
-      if (inInput) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (inInput || targetEl?.isContentEditable) return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "f" || e.key === "F")) {
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
       if ((e.key === "Delete" || e.key === "Backspace") && selectedPinId) {
         e.preventDefault();
         handleDeletePin(selectedPinId);
@@ -453,21 +464,49 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  const toggleFullscreen = async () => {
-    if (!fullscreen) {
+  const exitFullscreenNow = async () => {
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
       try {
-        if (shellRef.current?.requestFullscreen) await shellRef.current.requestFullscreen();
-      } catch {
-        /* iOS Safari fallback */
-      }
-      setFullscreen(true);
-    } else {
-      try {
-        if (document.fullscreenElement) await document.exitFullscreen();
+        await document.exitFullscreen();
       } catch {
         /* ignore */
       }
-      setFullscreen(false);
+    }
+    setCssFullscreen(false);
+    setFullscreen(false);
+  };
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      if (active) {
+        setCssFullscreen(false);
+        setFullscreen(true);
+      } else if (!cssFullscreen) {
+        setFullscreen(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, [cssFullscreen]);
+
+  const toggleFullscreen = async () => {
+    if (!fullscreen) {
+      const el = shellRef.current;
+      if (el && typeof el.requestFullscreen === "function") {
+        try {
+          await el.requestFullscreen();
+          setCssFullscreen(false);
+          setFullscreen(true);
+          return;
+        } catch {
+          /* Fallback to CSS pseudo-fullscreen when Fullscreen API rejects */
+        }
+      }
+      setCssFullscreen(true);
+      setFullscreen(true);
+    } else {
+      await exitFullscreenNow();
     }
   };
 
@@ -1290,6 +1329,16 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
             <span>{Math.round(activeBoard.camera.zoom * 100)}%</span>
             <button type="button" aria-label="Zoom in" onClick={() => handleZoom(0.15)}>+</button>
             <button type="button" onClick={handleFitAll}>{tV08(lang, "fitAll")}</button>
+            <button
+              type="button"
+              className="cb-hud-fullscreen-btn"
+              aria-label={fullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+              title={fullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+              aria-pressed={fullscreen}
+              onClick={() => void toggleFullscreen()}
+            >
+              <span aria-hidden="true">{fullscreen ? "✕" : "⛶"}</span>
+            </button>
           </div>
 
           {/* Bottom-Right ➕ FAB */}
@@ -1312,6 +1361,8 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               aria-label="Board Actions and Settings"
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchMove={(e) => e.stopPropagation()}
             >
               <div className="cb-fab-sheet__tabs" role="tablist">
                 <button
@@ -1319,7 +1370,10 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                   role="tab"
                   aria-selected={fabTab === "create"}
                   className={`cb-btn${fabTab === "create" ? " is-active" : ""}`}
-                  onClick={() => setFabTab("create")}
+                  onClick={() => {
+                    setFabTab("create");
+                    if (sheetBodyRef.current) sheetBodyRef.current.scrollTop = 0;
+                  }}
                 >
                   Create
                 </button>
@@ -1328,14 +1382,17 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                   role="tab"
                   aria-selected={fabTab === "settings"}
                   className={`cb-btn${fabTab === "settings" ? " is-active" : ""}`}
-                  onClick={() => setFabTab("settings")}
+                  onClick={() => {
+                    setFabTab("settings");
+                    if (sheetBodyRef.current) sheetBodyRef.current.scrollTop = 0;
+                  }}
                 >
                   Settings &amp; Tools
                 </button>
               </div>
 
               {fabTab === "create" && (
-                <div className="cb-fab-sheet__body">
+                <div ref={sheetBodyRef} className="cb-fab-sheet__body" onFocus={(e) => { (e.target as HTMLElement)?.scrollIntoView?.({ block: "nearest" }); }}>
                   <div className="cb-fab-sheet__kinds" role="group" aria-label="Card Type">
                     {([
                       ["note", "Custom Note"],
@@ -1436,15 +1493,23 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
               )}
 
               {fabTab === "settings" && (
-                <div className="cb-fab-sheet__body">
-                  <div className="cb-fab-section">
-                    <strong>Board View &amp; Grid</strong>
+                <div ref={sheetBodyRef} className="cb-fab-sheet__body" onFocus={(e) => { (e.target as HTMLElement)?.scrollIntoView?.({ block: "nearest" }); }}>
+                  <div className="cb-fab-section cb-fab-section--top">
+                    <div className="cb-fab-row cb-fab-row--between">
+                      <strong>Board View &amp; Fullscreen</strong>
+                      <button
+                        type="button"
+                        className={`cb-btn cb-fab-fullscreen-btn${fullscreen ? " is-active" : ""}`}
+                        aria-label={fullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+                        aria-pressed={fullscreen}
+                        onClick={() => void toggleFullscreen()}
+                      >
+                        {fullscreen ? tV08(lang, "exitFullscreen") : tV08(lang, "fullscreen")}
+                      </button>
+                    </div>
                     <div className="cb-fab-row">
                       <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} /> Snap to 20px grid</label>
                       <label><input type="checkbox" checked={showMinimap} onChange={(e) => setShowMinimap(e.target.checked)} /> Minimap</label>
-                      <button type="button" className="cb-btn" onClick={toggleFullscreen}>
-                        {fullscreen ? tV08(lang, "exitFullscreen") : tV08(lang, "fullscreen")}
-                      </button>
                     </div>
                   </div>
 
@@ -1494,16 +1559,28 @@ export function CaseBoardView({ lang, caseId, initialView = "board" }: Props) {
                     {aiSuggestions.length > 0 && (
                       <small>Matches: {aiSuggestions.map((s) => s.sharedKeyword).join(", ")}</small>
                     )}
-                    <div className="cb-fab-row">
-                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .qcase.zip (${exportCaseZip(activeBoard).byteLength} bytes).`)}>Export .qcase.zip</button>
-                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .canvas (${exportToObsidianCanvas(activeBoard).nodes.length} nodes).`)}>Export .canvas</button>
-                      <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared Markdown (${exportCaseMarkdown(activeBoard).length} chars).`)}>Export .md</button>
-                      <button type="button" className="cb-btn" onClick={() => window.print?.()}>Print</button>
-                    </div>
-                    <label>
-                      Import (.qcase.zip / .canvas / .json):
-                      <input type="file" accept=".zip,.json,.canvas" onChange={handleImportFile} />
-                    </label>
+                    <details
+                      className="cb-fab-see-more"
+                      onToggle={(e) => {
+                        if ((e.currentTarget as HTMLDetailsElement).open) {
+                          e.currentTarget.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+                        }
+                      }}
+                    >
+                      <summary>See more export &amp; backup tools</summary>
+                      <div className="cb-fab-see-more__content">
+                        <div className="cb-fab-row">
+                          <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .qcase.zip (${exportCaseZip(activeBoard).byteLength} bytes).`)}>Export .qcase.zip</button>
+                          <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared .canvas (${exportToObsidianCanvas(activeBoard).nodes.length} nodes).`)}>Export .canvas</button>
+                          <button type="button" className="cb-btn" onClick={() => setStatusMsg(`Prepared Markdown (${exportCaseMarkdown(activeBoard).length} chars).`)}>Export .md</button>
+                          <button type="button" className="cb-btn" onClick={() => window.print?.()}>Print</button>
+                        </div>
+                        <label>
+                          Import (.qcase.zip / .canvas / .json):
+                          <input type="file" accept=".zip,.json,.canvas" onChange={handleImportFile} />
+                        </label>
+                      </div>
+                    </details>
                   </div>
                 </div>
               )}

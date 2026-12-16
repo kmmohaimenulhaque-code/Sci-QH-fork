@@ -297,10 +297,25 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-36" || { echo "::error::Missing android-36 platform"; exit 1; }
           grep -q 'signingConfigs.findByName("release")' src-tauri/gen/android/app/build.gradle.kts || { echo "::error::Signing config missing in build.gradle.kts"; exit 1; }
           grep -q 'compileSdk = 36' src-tauri/gen/android/app/build.gradle.kts || { echo "::error::compileSdk = 36 missing in build.gradle.kts"; exit 1; }
-          ! grep -qE 'java\.io\.|java\.util\.|import java\.' src-tauri/gen/android/app/build.gradle.kts || { echo "::error::Forbidden java.* reference in build.gradle.kts"; exit 1; }
+          if grep -nE 'java\.io\.|java\.util\.|import java\.' src-tauri/gen/android/app/build.gradle.kts; then
+            echo "::error::Forbidden java.* reference in build.gradle.kts"
+            exit 1
+          fi
           grep -q 'android.suppressUnsupportedCompileSdk=36' src-tauri/gen/android/gradle.properties || { echo "::error::suppressUnsupportedCompileSdk=36 missing"; exit 1; }
-          rustup target list --installed | grep -q aarch64-linux-android || { echo "::error::Missing aarch64-linux-android target"; exit 1; }
+          for T in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            rustup target list --installed | grep -q "$T" || { echo "::error::Missing $T target"; exit 1; }
+          done
           echo "Android preflight OK"
+
+      - name: Upload Android Gradle diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-gradle-diagnostics
+          path: |
+            src-tauri/gen/android/app/build.gradle.kts
+            src-tauri/gen/android/gradle.properties
+          if-no-files-found: ignore
 
       - name: Build stripped per-ABI release APKs
         shell: bash
