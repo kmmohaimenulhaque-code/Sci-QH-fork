@@ -278,7 +278,7 @@ html[lang="ar"] body { line-height: 1.75; }
 .prayer-error { color: #e8a13a; font-size: 0.9rem; }
 .city-search { display: flex; gap: 0.5rem; }
 .city-search input {
-  flex: 1; background: var(--bg-inset); color: var(--ivory-primary);
+  flex: 1; min-width: 0; max-width: 100%; background: var(--bg-inset); color: var(--ivory-primary);
   border: 1px solid var(--border-hairline); border-radius: var(--radius-md);
   padding: 0.6rem 0.8rem; font-size: 0.95rem;
 }

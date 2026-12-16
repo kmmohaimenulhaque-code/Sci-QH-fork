@@ -99,7 +99,7 @@ describe("v0.8.7 Top Built-In Color Strip Removal, Wire Picker & Individual Nami
   });
 
   it("version is bumped to 0.8.7 in app version files", () => {
-    expect(APP_VERSION).toBe("0.8.8");
+    expect(APP_VERSION).toBe("0.8.9");
   });
 
   it("topBuiltInColorStripRemoved", () => {

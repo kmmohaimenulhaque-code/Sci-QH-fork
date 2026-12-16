@@ -1,6 +1,6 @@
 // Feature flags & session-scoped Safe Mode (?safe=1 + 2-crash watchdog).
 
-export const APP_VERSION = "0.8.8";
+export const APP_VERSION = "0.8.9";
 
 export interface FeatureFlags {
   caseBoard: boolean;        // v0.6.0a

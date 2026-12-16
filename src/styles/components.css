@@ -2,12 +2,26 @@
    Ayat & Science — Component Stylesheet (Matte Black & Golden Ivory)
    ========================================================================== */
 
+:root {
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--android-status-inset, 0px));
+}
+
 *,
 *::before,
 *::after {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+}
+
+input[type="text"],
+input[type="search"],
+input[type="url"],
+input:not([type]),
+textarea {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 html,
@@ -36,7 +50,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 1rem 1.25rem;
+  padding: calc(1rem + var(--safe-top)) 1.25rem 1rem;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -1321,8 +1335,8 @@ body {
 
 @media (max-width: 767px) {
   .topbar {
-    padding: 0.45rem 0.75rem;
-    min-height: 46px;
+    padding: calc(0.45rem + var(--safe-top)) 0.75rem 0.45rem;
+    min-height: calc(46px + var(--safe-top));
   }
   .brand-title {
     font-size: 1.15rem;
@@ -1409,7 +1423,7 @@ select:disabled {
   height: 100dvh;
   z-index: 120;
   background: var(--bg-obsidian);
-  padding: calc(10px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
+  padding: calc(10px + var(--safe-top)) calc(10px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
   box-sizing: border-box;
 }
 .cb-toolbar {
@@ -2083,8 +2097,17 @@ select:disabled {
 }
 @media (max-width: 480px) {
   .cb-hud-pill {
-    gap: 4px;
-    padding: 4px 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: calc(100% - 82px);
+    gap: 3px;
+    padding: 3px 5px;
+  }
+  .cb-hud-pill button {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0 7px;
+    font-size: 0.78rem;
   }
 }
 .cb-hud-pill button {
@@ -2376,6 +2399,8 @@ select:disabled {
   padding: 16px;
 }
 .cb-edit-modal {
+  max-height: 88dvh;
+  overflow-y: auto;
   width: min(420px, 100%);
   background: var(--bg-card);
   color: var(--ivory-primary);

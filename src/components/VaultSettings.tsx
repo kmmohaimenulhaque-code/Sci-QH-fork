@@ -83,14 +83,23 @@ export function VaultSettings({ entries, settings, onSettingsChange }: Props) {
         <p>{t(lang, "qfSync")}</p>
         <p className="muted">{syncLine}</p>
         {statusLine && <p className="muted">{statusLine}</p>}
-        {meta?.status === "error" && <p className="muted">{t(lang, "syncError")}</p>}
+        {meta?.status === "error" && (
+          <p className="prayer-error" role="alert">
+            {meta.message || t(lang, "syncError")}
+          </p>
+        )}
+        {(meta?.fetchedCount != null || meta?.validatedCount != null || meta?.cachedCount != null) && (
+          <p className="muted">
+            Fetched {meta.fetchedCount ?? 0} · Validated {meta.validatedCount ?? 0} · Cached {meta.cachedCount ?? 0}
+          </p>
+        )}
         <p className="muted">
           {cachedCount === null
             ? t(lang, "countingCached")
             : tCount(lang, "cachedVerses", cachedCount)}
         </p>
         <button className="btn-outline-gold btn-block" onClick={onSync} disabled={syncing}>
-          <UiIcon name="sync" size={16} /> {syncing ? t(lang, "syncing") : t(lang, "syncNow")}
+          <UiIcon name="sync" size={16} /> {syncing ? t(lang, "syncing") : meta?.status === "error" ? "Retry Sync" : t(lang, "syncNow")}
         </button>
         <hr className="hairline" />
         <p className="vault-row">

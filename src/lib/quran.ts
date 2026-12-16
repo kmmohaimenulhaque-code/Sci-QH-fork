@@ -3,22 +3,42 @@
 //   GET /api/quran/verses?surah=&from=&to=&lang=<one of 13 app languages>
 //   GET /api/quran/sync?keys=23:12,...&lang=<lang>
 // Ayah text is NEVER bundled. It hydrates from this device's IndexedDB cache
-// first, then the proxy when online. The proxy resolves a Quran Foundation
-// translation for the requested language; when none exists it returns the
-// English translation flagged as a fallback (translationLang="en"), which
-// the UI labels honestly. Unconfigured/offline states are honest
-// placeholders — never fake text.
+// first, then the proxy when online. Native Tauri builds (AppImage/APK/etc.)
+// resolve against VITE_QURAN_API_BASE or DEFAULT_NATIVE_QURAN_API_BASE.
 import type { AyahRef } from "./types";
 import { bundledEntries } from "./taxonomy";
 import { isLangCode } from "./i18n";
 import {
-  cacheVerses, getAllEntries, getCachedVerses, getSyncMeta, kvGet, kvPut,
+  cacheVerses, getAllEntries, getCachedVerses, getSyncMeta, kvPut,
   saveSyncMeta, verseKey,
   type CachedVerse, type Lang, type SyncMeta,
 } from "./store";
 import { chunkKeys } from "./engage";
 
 export type { Lang };
+
+/** Public hosted proxy fallback for native Tauri builds (never holds secrets). */
+export const DEFAULT_NATIVE_QURAN_API_BASE = "https://sci-qh-fork.vercel.app";
+
+export function isNativeWebview(): boolean {
+  if (typeof window === "undefined") return false;
+  const w = window as unknown as Record<string, unknown>;
+  if ("__TAURI_INTERNALS__" in w || "__TAURI__" in w) return true;
+  const proto = window.location?.protocol ?? "";
+  const host = window.location?.hostname ?? "";
+  return proto === "tauri:" || host === "tauri.localhost";
+}
+
+export function getQuranApiBase(envBase?: string): string {
+  const fromEnv = (envBase ?? import.meta.env?.VITE_QURAN_API_BASE ?? "").trim();
+  if (fromEnv) return fromEnv.replace(/\/+$/, "");
+  return isNativeWebview() ? DEFAULT_NATIVE_QURAN_API_BASE : "";
+}
+
+export function quranApiUrl(path: string, envBase?: string): string {
+  const base = getQuranApiBase(envBase);
+  return `${base}${path}`;
+}
 
 export interface VerseText { surah: number; ayah: number; arabic: string; translation: string }
 
@@ -58,20 +78,51 @@ export function daysUntilRefresh(meta: SyncMeta, now: Date = new Date()): number
   return Math.max(0, Math.ceil((due - now.getTime()) / (24 * 60 * 60 * 1000)));
 }
 
-async function fetchJSON(url: string): Promise<{ status: number; body: unknown }> {
-  const res = await fetch(url, { headers: { accept: "application/json" } });
-  let body: unknown = null;
-  try { body = await res.json(); } catch { /* non-JSON body */ }
-  return { status: res.status, body };
+async function fetchJSON(
+  url: string,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs = 12_000,
+): Promise<{ status: number; body: unknown; nonJson: boolean }> {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetchFn(url, {
+      headers: { accept: "application/json" },
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    const ct = (res.headers?.get?.("content-type") || "").toLowerCase();
+    if (ct && !ct.includes("application/json") && !ct.includes("+json")) {
+      return { status: res.status, body: null, nonJson: true };
+    }
+    try {
+      const body = await res.json();
+      return { status: res.status, body, nonJson: false };
+    } catch {
+      return { status: res.status, body: null, nonJson: true };
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-export async function fetchQuranStatus(): Promise<QuranStatus> {
+export async function fetchQuranStatus(
+  opts: { fetchFn?: typeof fetch; envBase?: string } = {},
+): Promise<QuranStatus> {
   try {
-    const { status, body } = await fetchJSON("/api/quran/status");
+    const { status, body, nonJson } = await fetchJSON(
+      quranApiUrl("/api/quran/status", opts.envBase),
+      opts.fetchFn,
+    );
+    if (nonJson) {
+      return {
+        configured: false, reachable: true, kind: "http", httpStatus: status,
+        message: `Sync service returned non-JSON (HTTP ${status}) — proxy URL or rewrite misrouted.`,
+      };
+    }
     if (isObj(body)) {
       const configured = body.configured === true || body.ok === true;
       const message = typeof body.message === "string"
@@ -139,14 +190,11 @@ function fromCache(cached: CachedVerse[], requested: Lang, message: string): Hyd
   };
 }
 
-/**
- * Hydrate an ayah range in the chosen language: IndexedDB cache first,
- * proxy when online. If the chosen language is unavailable (no QF
- * translation, offline, unconfigured) but English is cached, the English
- * text is shown with fallback=true so the UI can label it — the Arabic is
- * identical either way. Otherwise an honest placeholder state.
- */
-export async function hydrateAyah(ref: AyahRef, lang: Lang): Promise<HydrationResult> {
+export async function hydrateAyah(
+  ref: AyahRef,
+  lang: Lang,
+  opts: { fetchFn?: typeof fetch; envBase?: string } = {},
+): Promise<HydrationResult> {
   const cached = await getCachedVerses(ref.surah, ref.ayahFrom, ref.ayahTo, lang);
   if (cached) return fromCache(cached, lang, "From this device's Content Sync cache.");
 
@@ -170,8 +218,14 @@ export async function hydrateAyah(ref: AyahRef, lang: Lang): Promise<HydrationRe
     );
   }
   try {
-    const url = `/api/quran/verses?surah=${ref.surah}&from=${ref.ayahFrom}&to=${ref.ayahTo}&lang=${lang}`;
-    const { status, body } = await fetchJSON(url);
+    const url = quranApiUrl(
+      `/api/quran/verses?surah=${ref.surah}&from=${ref.ayahFrom}&to=${ref.ayahTo}&lang=${lang}`,
+      opts.envBase,
+    );
+    const { status, body, nonJson } = await fetchJSON(url, opts.fetchFn);
+    if (nonJson) {
+      return placeholder("error", `Sync service returned non-JSON (HTTP ${status}) — proxy misrouted.`);
+    }
     if (status === 501 || status === 503 || (isObj(body) && body.configured === false)) {
       return placeholder(
         "unconfigured",
@@ -186,8 +240,6 @@ export async function hydrateAyah(ref: AyahRef, lang: Lang): Promise<HydrationRe
     if (verses.length < expected) {
       return placeholder("not-synced", "Not synced yet — the sync service returned no text for this ayah.");
     }
-    // The proxy reports which language the translation actually is
-    // (English when Quran Foundation has none for the requested language).
     const translationLang: Lang =
       isObj(body) && isLangCode(body.translationLang) ? body.translationLang : lang;
     const now = new Date().toISOString();
@@ -208,12 +260,15 @@ export async function hydrateAyah(ref: AyahRef, lang: Lang): Promise<HydrationRe
 }
 
 /**
- * Run a sync round-trip and record metadata (lastSyncAt / etag / status).
- * Always caches English + Bengali (the original pair, so switching back is
- * instant and offline-safe) plus the currently chosen language when it is
- * a third one. Keys cover bundled + installed corpus ayahs, chunked into 300-key batches.
+ * Run a sync round-trip and record metadata.
+ * - Rejects non-JSON / HTML 200 responses.
+ * - Treats HTTP 200 with 0 validated verses as an ERROR (never stamps lastSyncAt or status "ok").
+ * - Never wipes a previously cached verse store on empty/failed responses.
  */
-export async function syncNow(preferredLang: Lang = "en"): Promise<SyncMeta> {
+export async function syncNow(
+  preferredLang: Lang = "en",
+  opts: { fetchFn?: typeof fetch; envBase?: string } = {},
+): Promise<SyncMeta> {
   const prev = await getSyncMeta();
   try {
     const keys = new Set<string>();
@@ -224,69 +279,126 @@ export async function syncNow(preferredLang: Lang = "en"): Promise<SyncMeta> {
     }
     const allKeys = [...keys];
     const langs: Lang[] = [...new Set<Lang>(["en", "bn", preferredLang])];
-    let synced = 0;
+    let fetched = 0;
+    let validated = 0;
     let etag = prev.etag;
     const failedBatches: string[] = [];
+    const stagedToCache: CachedVerse[] = [];
+
     for (const lang of langs) {
-     for (const batch of chunkKeys(allKeys, 300)) {
-      let { status, body } = await fetchJSON(`/api/quran/sync?keys=${batch.join(",")}&lang=${lang}`);
-      if (status >= 500) { // one retry, then queue for next sync (resume)
-        await new Promise((r) => setTimeout(r, 800));
-        ({ status, body } = await fetchJSON(`/api/quran/sync?keys=${batch.join(",")}&lang=${lang}`));
+      for (const batch of chunkKeys(allKeys, 300)) {
+        const url = quranApiUrl(`/api/quran/sync?keys=${batch.join(",")}&lang=${lang}`, opts.envBase);
+        let { status, body, nonJson } = await fetchJSON(url, opts.fetchFn);
+        if (status >= 500) {
+          await new Promise((r) => setTimeout(r, 800));
+          ({ status, body, nonJson } = await fetchJSON(url, opts.fetchFn));
+        }
+        if (nonJson) {
+          const meta: SyncMeta = {
+            ...prev,
+            status: "error",
+            fetchedCount: fetched,
+            validatedCount: validated,
+            cachedCount: 0,
+            message: `Sync service returned non-JSON (HTTP ${status}); existing cache preserved.`,
+          };
+          await saveSyncMeta(meta);
+          return meta;
+        }
+        if (status >= 500) { failedBatches.push(`${lang}:${batch[0]}..${batch.length}`); continue; }
+        if (status === 501 || status === 503 || (isObj(body) && body.configured === false)) {
+          const meta: SyncMeta = {
+            ...prev,
+            status: "unconfigured",
+            fetchedCount: fetched,
+            validatedCount: validated,
+            cachedCount: 0,
+            message: "Quran Foundation credentials are not configured on the server yet.",
+          };
+          await saveSyncMeta(meta);
+          return meta;
+        }
+        if (status < 200 || status >= 300) {
+          const meta: SyncMeta = {
+            ...prev,
+            status: "error",
+            fetchedCount: fetched,
+            validatedCount: validated,
+            cachedCount: 0,
+            message: `Sync failed (HTTP ${status}).`,
+          };
+          await saveSyncMeta(meta);
+          return meta;
+        }
+        if (isObj(body) && typeof body.etag === "string") etag = body.etag;
+        const translationLang: Lang =
+          isObj(body) && isLangCode(body.translationLang) ? body.translationLang : lang;
+        const verses = isObj(body) && Array.isArray(body.verses) ? body.verses : [];
+        fetched += verses.length;
+        const now = new Date().toISOString();
+        for (const v of verses) {
+          if (
+            !isObj(v) ||
+            typeof v.surah !== "number" ||
+            typeof v.ayah !== "number" ||
+            typeof v.arabic !== "string" ||
+            v.arabic.length === 0
+          ) {
+            continue;
+          }
+          stagedToCache.push({
+            key: verseKey(v.surah, v.ayah, lang),
+            surah: v.surah,
+            ayah: v.ayah,
+            lang,
+            translationLang,
+            arabic: v.arabic,
+            translation: typeof v.translation === "string" ? v.translation : "",
+            cachedAt: now,
+          });
+          validated += 1;
+        }
       }
-      if (status >= 500) { failedBatches.push(`${lang}:${batch[0]}..${batch.length}`); continue; }
-      if (status === 501 || status === 503 || (isObj(body) && body.configured === false)) {
-        const meta: SyncMeta = {
-          ...prev, status: "unconfigured",
-          message: "Quran Foundation credentials are not configured on the server yet.",
-        };
-        await saveSyncMeta(meta);
-        return meta;
-      }
-      if (status < 200 || status >= 300) {
-        const meta: SyncMeta = { ...prev, status: "error", message: `Sync failed (HTTP ${status}).` };
-        await saveSyncMeta(meta);
-        return meta;
-      }
-      if (isObj(body) && typeof body.etag === "string") etag = body.etag;
-      const translationLang: Lang =
-        isObj(body) && isLangCode(body.translationLang) ? body.translationLang : lang;
-      const verses = isObj(body) && Array.isArray(body.verses) ? body.verses : [];
-      const now = new Date().toISOString();
-      const toCache: CachedVerse[] = [];
-      for (const v of verses) {
-        if (!isObj(v) || typeof v.surah !== "number" || typeof v.ayah !== "number") continue;
-        toCache.push({
-          key: verseKey(v.surah, v.ayah, lang), surah: v.surah, ayah: v.ayah, lang,
-          translationLang,
-          arabic: typeof v.arabic === "string" ? v.arabic : "",
-          translation: typeof v.translation === "string" ? v.translation : "",
-          cachedAt: now,
-        });
-      }
-      await cacheVerses(toCache);
-      synced += toCache.length;
-     }
     }
-    // Retry queue: failed batches resume on next syncNow/maybeAutoRefresh.
+
+    if (validated === 0) {
+      const meta: SyncMeta = {
+        ...prev,
+        status: "error",
+        fetchedCount: fetched,
+        validatedCount: 0,
+        cachedCount: 0,
+        message: "Sync returned 0 valid verses; existing cache preserved.",
+      };
+      await saveSyncMeta(meta);
+      return meta;
+    }
+
+    await cacheVerses(stagedToCache);
     await kvPut("syncRetryQueue", failedBatches).catch(() => undefined);
     const meta: SyncMeta = {
       lastSyncAt: new Date().toISOString(),
       etag,
       status: "ok",
-      syncedCount: synced,
-      message: `Content Sync complete: ${synced} verse translations cached on this device.`,
+      syncedCount: validated,
+      fetchedCount: fetched,
+      validatedCount: validated,
+      cachedCount: stagedToCache.length,
+      message: `Content Sync complete: ${stagedToCache.length} verse translations cached on this device.`,
     };
     await saveSyncMeta(meta);
     return meta;
   } catch {
-    const meta: SyncMeta = { ...prev, status: "error", message: "Offline — sync will retry when you are back online." };
+    const meta: SyncMeta = {
+      ...prev,
+      status: "error",
+      message: "Could not reach sync service — existing cache preserved.",
+    };
     await saveSyncMeta(meta);
     return meta;
   }
 }
 
-/** 7-day refresh check, called on app start. Silent when unconfigured/offline. */
 export async function maybeAutoRefresh(lang: Lang = "en"): Promise<SyncMeta> {
   const meta = await getSyncMeta();
   if (!needsRefresh(meta)) return meta;

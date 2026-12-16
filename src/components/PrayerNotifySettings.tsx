@@ -40,7 +40,8 @@ export function PrayerNotifySettings({ settings, onSettingsChange, pn }: Props) 
   const lang = settings.lang;
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<GeoPlace[]>([]);
-  const [locError, setLocError] = useState(false);
+  const [locError, setLocError] = useState<string | null>(null);
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const notify = settings.notify;
   const prayer = settings.prayer;
 
@@ -60,10 +61,10 @@ export function PrayerNotifySettings({ settings, onSettingsChange, pn }: Props) 
     if (!query.trim()) return;
     try {
       setResults(await searchCities(query.trim()));
-      setLocError(false);
-    } catch {
+      setLocError(null);
+    } catch (err) {
       setResults([]);
-      setLocError(true);
+      setLocError(err instanceof Error ? err.message : "City search failed");
     }
   };
 
@@ -71,9 +72,9 @@ export function PrayerNotifySettings({ settings, onSettingsChange, pn }: Props) 
     try {
       const p = await devicePlace();
       pn.setPlace({ ...p, city: pn.place.city, country: pn.place.country, countryCode: pn.place.countryCode });
-      setLocError(false);
-    } catch {
-      setLocError(true);
+      setLocError(null);
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : "Device location failed");
     }
   };
 
@@ -132,7 +133,7 @@ export function PrayerNotifySettings({ settings, onSettingsChange, pn }: Props) 
             ))}
           </div>
         )}
-        {locError && <p className="prayer-error" role="alert">{t(lang, "prayerConnectError")}</p>}
+        {locError && <p className="prayer-error" role="alert">{locError}</p>}
 
         <label className="vault-row">
           <span>{t(lang, "timezone")}</span>
@@ -175,14 +176,44 @@ export function PrayerNotifySettings({ settings, onSettingsChange, pn }: Props) 
           </select>
         </label>
 
-        {pn.fetchFailed && (
-          <p className="prayer-error" role="alert">
-            {pn.cache
-              ? t(lang, "prayerStaleCache", {
-                  date: fmtDateTime(lang, new Date(pn.cache.fetchedAt)),
-                })
-              : t(lang, "prayerConnectError")}
+        {(pn.calculatedOffline || pn.cache?.source === "local-calc") && (
+          <p className="muted" role="status">
+            <span className="pill-offline">Calculated offline</span>
           </p>
+        )}
+        {(pn.fetchFailed || pn.diagnostic) && (
+          <div className="prayer-error" role="alert">
+            <p>
+              {pn.cache && pn.stale
+                ? t(lang, "prayerStaleCache", {
+                    date: fmtDateTime(lang, new Date(pn.cache.fetchedAt)),
+                  })
+                : pn.diagnostic
+                  ? `${pn.diagnostic.code}: ${pn.diagnostic.message}`
+                  : t(lang, "prayerConnectError")}
+            </p>
+            {pn.diagnostic && (
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "6px" }}>
+                <button
+                  type="button"
+                  className="btn-outline-gold"
+                  onClick={() => pn.refresh(true).catch(() => undefined)}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="btn-outline-gold"
+                  onClick={() => {
+                    const text = `${pn.diagnostic?.kind} | ${pn.diagnostic?.code} | ${pn.diagnostic?.message}`;
+                    navigator.clipboard?.writeText(text).then(() => setCopiedDiag(true)).catch(() => undefined);
+                  }}
+                >
+                  {copiedDiag ? "Copied" : "Copy diagnostic"}
+                </button>
+              </div>
+            )}
+          </div>
         )}
         {today ? (
           <>

@@ -179,7 +179,7 @@ describe("prayer times", () => {
 
   it("fetch failure with no usable cache is an explicit error state", async () => {
     const failFetch = vi.fn(async () => { throw new Error("offline"); }) as unknown as typeof fetch;
-    const other = { ...place, city: "Nowhereville", country: "Nowhereland" };
+    const other = { city: "Nowhereville", country: "Nowhereland", source: "manual" as const };
     const result = await fetchPrayerTimes(other, 3, 0, "Asia/Dhaka",
       { force: true, now, fetchFn: failFetch });
     expect(result.status).toBe("error");

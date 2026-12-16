@@ -79,7 +79,7 @@ beforeEach(() => {
 
 describe("v0.8.0 Feature Flags, Safe Mode & 14-Language i18n", () => {
   it("supports all 4 a/b flag combinations and session-scoped 2-crash Safe Mode", () => {
-    expect(APP_VERSION).toBe("0.8.8");
+    expect(APP_VERSION).toBe("0.8.9");
     expect(readFeatureFlags("?flags=a=1,b=0")).toMatchObject({ caseBoard: true, hadithEverywhere: false });
     expect(readFeatureFlags("?flags=a=0,b=1")).toMatchObject({ caseBoard: false, hadithEverywhere: true });
     expect(readFeatureFlags("?flags=a=0,b=0")).toMatchObject({ caseBoard: false, hadithEverywhere: false });

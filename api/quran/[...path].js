@@ -3,62 +3,22 @@
 //
 // Why a proxy: Quran Foundation Content APIs are server-side only for
 // confidential (backend) clients. The client_secret must NEVER ship in the
-// browser/mobile bundle. This function holds it (env only), mints an
+// browser/mobile/desktop bundle. This function holds it (env only), mints an
 // OAuth2 client_credentials token, and returns normalized verses.
 //
-// Verified against Quran Foundation docs (2026-12-13, api-docs.quran.com /
-// api-docs.quran.foundation):
-//   - Token: POST {authBase}/oauth2/token, HTTP Basic client_id:client_secret,
-//     form body grant_type=client_credentials&scope=...
-//     production authBase = https://oauth2.quran.foundation
-//     prelive    authBase = https://prelive-oauth2.quran.foundation
-//   - Content base: production https://apis.quran.foundation/content/api/v4
-//                   prelive    https://apis-prelive.quran.foundation/content/api/v4
-//   - Prelive dataset = Surahs 1-2 only; production = full 114.
-//   - New backend clients get granular scopes (content.quran.read,
-//     content.translations.read, content.tafsirs.read, content.audio.read,
-//     content.metadata.read, content.sync.read, ...); older credentials hold
-//     legacy `content`. Requesting an ungranted scope -> invalid_scope.
-//     => We request granular first, fall back once to legacy `content`.
-//   - Per-request headers: x-auth-token: <token>, x-client-id: <client_id>.
-//   - Verses: GET /verses/by_range?from=23:12&to=23:14&fields=text_uthmani
-//     &translations=<resourceId>  (also /verses/by_chapter/{n}, /verses/by_key/{k})
-//   - English translation resource 20 = Saheeh International (verified).
-//   - The other 12 app languages (fr ar es pt de ru zh hi ur bn id ja):
-//     ids are resolved live from GET /resources/translations?language=<xx>
-//     and cached 24h (negative results 1h). A candidate id below is used
-//     ONLY if it appears in that language's live list, so a stale/wrong
-//     candidate can never serve another language's text; otherwise the
-//     first listed translation for the language wins. Env override per
-//     language: QF_TRANSLATION_<LANG> (e.g. QF_TRANSLATION_UR=97).
-//   - If Quran Foundation lists no translation for a language, the proxy
-//     returns the English translation with translationLang="en" and
-//     fallback=true so the client labels it honestly. Never faked.
-//
-// Client contract (same-origin only, no CORS wildcard):
-//   GET /api/quran/status
-//     -> 200 {configured, environment: "production"|"prelive"|"unconfigured"}
-//   GET /api/quran/verses?surah=23&from=12&to=14&lang=<13 app languages>
-//     -> 200 {verses:[{surah,ayah,arabic,translation,lang}], lang,
-//             translationLang, translationId, fallback, environment}
-//   GET /api/quran/sync?keys=23:12,23:13,2:255&lang=<lang>
-//     -> 200 {verses:[...], etag, syncedAt, lang, translationLang,
-//             translationId, fallback, environment}  (ETag / 304 aware)
-//        Verses-batch sync: the full Content Resource Sync snapshot API
-//        (resources filter, snapshot_url mutations, quran_core:1) is real but
-//        its snapshot payloads are resource-shaped, not verse-shaped, and
-//        quran_core was still pending licensing approval in the docs we
-//        checked. Until that is confirmed with live credentials, sync is an
-//        honest batch fetch of exactly the seed ayah keys the client asks
-//        for, with a content-hash ETag so the client can revalidate cheaply
-//        on its 7-day refresh cycle. No raw Quran text is bundled in the repo.
-//   Unconfigured (no QF_CLIENT_ID/QF_CLIENT_SECRET):
-//     status -> 200 configured:false; verses/sync -> 503 qf_not_configured.
+// Security & Abuse Controls:
+//   - Server-only secrets: QF_CLIENT_ID / QF_CLIENT_SECRET / QF_ENV read from process.env.
+//   - Never returns or logs secrets, tokens, or Authorization/x-auth-token headers.
+//   - Strict route allowlist (status, verses, sync) + strict integer/key validation (no SSRF).
+//   - Read-only CORS (Access-Control-Allow-Origin: *) for Tauri desktop/Android webviews
+//     (origins vary: tauri://localhost, http://tauri.localhost, https://tauri.localhost).
+//     CORS is NOT authentication — the endpoint allowlist, param validation, timeouts,
+//     caching, and per-IP rate limiter are the abuse controls.
+//   - Rate limit: in-memory per-IP window (best-effort per warm Vercel serverless instance;
+//     not shared across cold/concurrent instances without an external store like Upstash/KV).
 
 import { createHash } from "node:crypto";
 
-// Request only the scopes this proxy actually calls: asking for an
-// ungranted extra scope fails the whole token request (invalid_scope).
 const GRANULAR_SCOPES = [
   "content.quran.read",
   "content.translations.read",
@@ -79,36 +39,41 @@ const ENVS = {
 const CACHE_CONTROL =
   "public, s-maxage=604800, stale-while-revalidate=86400"; // 7-day sync cadence
 
-// The 13 app languages (Settings picker). Values are the language codes
-// Quran Foundation expects on /resources/translations?language=.
+const UPSTREAM_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 60;
+
 const SUPPORTED_LANGS = [
   "en", "fr", "ar", "fa", "es", "pt", "de", "ru", "zh", "hi", "ur", "bn", "id", "ja",
 ];
 
-// Candidate translation resource ids (Quran.com/QF catalogue). Each is
-// honoured ONLY when the live /resources/translations list for that exact
-// language contains it — see resolveTranslation(). English 20 (Saheeh
-// International) is verified; the rest are preferences, not assumptions.
 const CANDIDATE_TRANSLATION_IDS = {
   en: "20", // Saheeh International (verified)
-  fr: "31", // Muhammad Hamidullah
-  ar: "91", // Al-Muyassar (Arabic tafsir-style rendering, if listed)
-  fa: "29", // Makarem Shirazi / Persian (resolved live via QF /resources/translations)
-  es: "83", // Spanish (candidate)
-  pt: "43", // Samir El-Hayek (candidate)
-  de: "27", // Bubenheim & Elyas
-  ru: "45", // Elmir Kuliev
-  zh: "56", // Ma Jian (Simplified Chinese, candidate)
-  hi: "122", // Hindi (candidate)
-  ur: "97", // Urdu (candidate)
-  bn: "161", // Taisirul Quran (candidate)
-  id: "33", // Indonesian Ministry of Religious Affairs
-  ja: "35", // Japanese (candidate)
+  fr: "31",
+  ar: "91",
+  fa: "29",
+  es: "83",
+  pt: "43",
+  de: "27",
+  ru: "45",
+  zh: "56",
+  hi: "122",
+  ur: "97",
+  bn: "161",
+  id: "33",
+  ja: "35",
+};
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, If-None-Match",
+  "Access-Control-Expose-Headers": "ETag",
 };
 
 function config() {
-  const clientId = ((process.env.QF_CLIENT_ID || "").trim()).trim();
-  const clientSecret = ((process.env.QF_CLIENT_SECRET || "").trim()).trim();
+  const clientId = (process.env.QF_CLIENT_ID || "").trim();
+  const clientSecret = (process.env.QF_CLIENT_SECRET || "").trim();
   const envName = (process.env.QF_ENV || "prelive").toLowerCase();
   const environment = envName === "production" ? "production" : "prelive";
   return {
@@ -117,8 +82,6 @@ function config() {
     configured: Boolean(clientId && clientSecret),
     environment,
     ...ENVS[environment],
-    // Per-language env pins, e.g. QF_TRANSLATION_BN. English defaults to
-    // the verified Saheeh International id; others resolve live if unset.
     translationOverrides: Object.fromEntries(
       SUPPORTED_LANGS.map((l) => [l, process.env[`QF_TRANSLATION_${l.toUpperCase()}`] || ""]),
     ),
@@ -127,26 +90,75 @@ function config() {
 
 // ---- token cache (module scope; survives warm invocations) ----
 let tokenCache = { token: null, expiresAt: 0, scopeMode: null };
-// lang -> { id: string|null, expiresAt } resolved translation ids.
 const translationCache = new Map();
+// Best-effort per-instance IP rate limit buckets.
+const ipBuckets = new Map();
+
+export function _resetProxyStateForTests() {
+  tokenCache = { token: null, expiresAt: 0, scopeMode: null };
+  translationCache.clear();
+  ipBuckets.clear();
+}
+
+function getClientIp(req) {
+  const fwd = req.headers?.["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
+  const real = req.headers?.["x-real-ip"];
+  if (typeof real === "string" && real.trim()) return real.trim();
+  return req.socket?.remoteAddress || "unknown";
+}
+
+function checkRateLimit(ip, now = Date.now()) {
+  if (ipBuckets.size > 2000) {
+    for (const [k, b] of ipBuckets.entries()) {
+      if (now >= b.resetAt) ipBuckets.delete(k);
+    }
+  }
+  let bucket = ipBuckets.get(ip);
+  if (!bucket || now >= bucket.resetAt) {
+    bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    ipBuckets.set(ip, bucket);
+  }
+  bucket.count += 1;
+  if (bucket.count > RATE_LIMIT_MAX) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchWith429Backoff(url, init, retries = 2) {
+async function fetchWithTimeoutAndBackoff(url, init = {}, retries = 2) {
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(url, init);
-    if (res.status !== 429 || attempt >= retries) return res;
-    const retryAfter = Number(res.headers.get("retry-after"));
-    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
-      ? Math.min(retryAfter * 1000, 5000)
-      : Math.min(500 * 2 ** attempt, 5000);
-    await sleep(waitMs);
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), UPSTREAM_TIMEOUT_MS) : null;
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (res.status !== 429 || attempt >= retries) return res;
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 5000)
+        : Math.min(500 * 2 ** attempt, 5000);
+      await sleep(waitMs);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const timeoutErr = new Error("qf_upstream_timeout");
+        timeoutErr.code = "qf_upstream_timeout";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 
 async function requestToken(cfg, scope) {
   const basic = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString("base64");
-  const res = await fetchWith429Backoff(`${cfg.authBase}/oauth2/token`, {
+  const res = await fetchWithTimeoutAndBackoff(`${cfg.authBase}/oauth2/token`, {
     method: "POST",
     headers: {
       Authorization: `Basic ${basic}`,
@@ -163,8 +175,6 @@ async function getToken(cfg) {
   if (tokenCache.token && Date.now() < tokenCache.expiresAt - 30_000) {
     return tokenCache.token;
   }
-  // Granular scopes for new backend clients; legacy `content` fallback for
-  // older credentials (docs: requesting an ungranted scope -> invalid_scope).
   const modes = tokenCache.scopeMode
     ? [tokenCache.scopeMode]
     : [GRANULAR_SCOPES, "content.quran.read", "content"];
@@ -180,9 +190,10 @@ async function getToken(cfg) {
       return tokenCache.token;
     }
     lastError = { status: res.status, error: data.error || "token_request_failed" };
-    if (data.error !== "invalid_scope") break; // only scope mismatch retries
+    if (data.error !== "invalid_scope") break;
   }
   const err = new Error("qf_token_failed");
+  err.code = "qf_token_failed";
   err.upstreamStatus = lastError?.status;
   err.upstreamError = lastError?.error;
   throw err;
@@ -190,7 +201,7 @@ async function getToken(cfg) {
 
 async function qfGet(cfg, path) {
   const token = await getToken(cfg);
-  const res = await fetchWith429Backoff(`${cfg.apiBase}${path}`, {
+  const res = await fetchWithTimeoutAndBackoff(`${cfg.apiBase}${path}`, {
     headers: {
       "x-auth-token": token,
       "x-client-id": cfg.clientId,
@@ -201,13 +212,6 @@ async function qfGet(cfg, path) {
   return res;
 }
 
-/**
- * Resolve the Quran Foundation translation id for a language.
- * Returns { id, translationLang, fallback }: when no translation exists
- * for the language, id is the English one and fallback=true.
- * Resolution order: env pin -> cached -> live /resources/translations
- * (candidate id if present in that language's list, else first listed).
- */
 async function resolveTranslation(cfg, lang) {
   const pinned = cfg.translationOverrides[lang];
   if (pinned) return { id: pinned, translationLang: lang, fallback: false };
@@ -235,12 +239,10 @@ async function resolveTranslation(cfg, lang) {
       id = candidate && ids.includes(candidate) ? candidate : ids[0] ?? null;
     }
   } catch {
-    id = null; // resolution failure -> honest English fallback below
+    id = null;
   }
   translationCache.set(lang, {
     id,
-    // Cache hits a day; misses only an hour so a newly added QF
-    // translation is picked up without a redeploy.
     expiresAt: Date.now() + (id ? 24 : 1) * 3600 * 1000,
   });
   return id ? { id, translationLang: lang, fallback: false } : englishFallback();
@@ -252,7 +254,7 @@ function englishFallback() {
 
 function stripHtml(text) {
   return String(text || "")
-    .replace(/<sup[^>]*>.*?<\/sup>/gi, "") // footnote markers
+    .replace(/<sup[^>]*>.*?<\/sup>/gi, "")
     .replace(/<[^>]+>/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -284,7 +286,6 @@ async function fetchRange(cfg, surah, from, to, resolved) {
   if (translationId) params.set("translations", translationId);
   let res = await qfGet(cfg, `/verses/by_range?${params}`);
   if (!res.ok && (res.status === 400 || res.status === 404)) {
-    // Fallback shape: whole chapter page, filtered client-side here.
     const p2 = new URLSearchParams({
       fields: "text_uthmani",
       per_page: "300",
@@ -302,24 +303,68 @@ async function fetchRange(cfg, surah, from, to, resolved) {
   return { res, verses: (data.verses || []).map((v) => normalizeVerse(v, lang)) };
 }
 
+function setCorsHeaders(res) {
+  for (const [k, v] of Object.entries(CORS_HEADERS)) res.setHeader(k, v);
+}
+
 function sendJson(res, status, body, extraHeaders = {}) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  // Same-origin only: no Access-Control-Allow-Origin wildcard. The SPA and
-  // Tauri shell call this through their own origin / configured API base.
+  setCorsHeaders(res);
   for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
   res.end(JSON.stringify(body));
 }
 
+function redactErrorText(err) {
+  const raw = String(err?.code || err?.message || "unknown");
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, "Basic [REDACTED]");
+}
+
 const isIntIn = (n, lo, hi) => Number.isInteger(n) && n >= lo && n <= hi;
+const FORBIDDEN_SSRF_PARAMS = ["url", "target", "endpoint", "host", "redirect", "proxy"];
 
 export default async function handler(req, res) {
+  setCorsHeaders(res);
+
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    return res.end();
+  }
+
+  if (req.method !== "GET") {
+    return sendJson(res, 405, {
+      error: "method_not_allowed",
+      code: "method_not_allowed",
+      status: 405,
+      message: "Only GET and OPTIONS are allowed.",
+    });
+  }
+
+  const rl = checkRateLimit(getClientIp(req));
+  if (!rl.allowed) {
+    return sendJson(res, 429, {
+      error: "rate_limited",
+      code: "rate_limited",
+      status: 429,
+      message: "Too many requests; please retry shortly.",
+    }, { "Retry-After": String(rl.retryAfterSec), "Cache-Control": "no-store" });
+  }
+
   const cfg = config();
   const url = new URL(req.url, "http://localhost");
   const route = url.pathname.replace(/^\/api\/quran\/?/, "").replace(/\/$/, "");
 
-  if (req.method !== "GET") {
-    return sendJson(res, 405, { error: "method_not_allowed" });
+  for (const forbidden of FORBIDDEN_SSRF_PARAMS) {
+    if (url.searchParams.has(forbidden)) {
+      return sendJson(res, 400, {
+        error: "invalid_params",
+        code: "forbidden_param",
+        status: 400,
+        message: `Unsupported parameter: ${forbidden}`,
+      }, { "Cache-Control": "no-store" });
+    }
   }
 
   if (route === "status" || route === "") {
@@ -335,12 +380,19 @@ export default async function handler(req, res) {
   }
 
   if (route !== "verses" && route !== "sync") {
-    return sendJson(res, 404, { error: "not_found", message: `Unknown route: ${route}` });
+    return sendJson(res, 404, {
+      error: "not_found",
+      code: "not_found",
+      status: 404,
+      message: `Unknown route: ${route}`,
+    }, { "Cache-Control": "no-store" });
   }
 
   if (!cfg.configured) {
     return sendJson(res, 503, {
       error: "qf_not_configured",
+      code: "qf_not_configured",
+      status: 503,
       message:
         "Quran Foundation credentials are not configured on the server " +
         "(QF_CLIENT_ID / QF_CLIENT_SECRET). Quran text is served only via " +
@@ -361,14 +413,19 @@ export default async function handler(req, res) {
           !isIntIn(to, from, 286) || to - from > 50) {
         return sendJson(res, 400, {
           error: "invalid_params",
+          code: "invalid_params",
+          status: 400,
           message: "Expected surah 1-114, from>=1, to>=from, range <= 51 ayahs.",
-        });
+        }, { "Cache-Control": "no-store" });
       }
       const resolved = await resolveTranslation(cfg, lang);
       const { res: upstream, verses } = await fetchRange(cfg, surah, from, to, resolved);
       if (!verses) {
-        return sendJson(res, upstream.status === 429 ? 429 : 502, {
+        const status = upstream.status === 429 ? 429 : 502;
+        return sendJson(res, status, {
           error: "qf_upstream_error",
+          code: "qf_upstream_error",
+          status,
           message: `Quran Foundation Content API returned HTTP ${upstream.status}.`,
           environment: cfg.environment,
         }, { "Cache-Control": "no-store" });
@@ -397,8 +454,10 @@ export default async function handler(req, res) {
     if (keys.length === 0 || keys.length > 300) {
       return sendJson(res, 400, {
         error: "invalid_params",
+        code: "invalid_params",
+        status: 400,
         message: "Expected ?keys=23:12,23:13,... (1-300 keys).",
-      });
+      }, { "Cache-Control": "no-store" });
     }
     const parsed = [];
     for (const key of keys) {
@@ -406,12 +465,13 @@ export default async function handler(req, res) {
       if (!m || !isIntIn(Number(m[1]), 1, 114) || !isIntIn(Number(m[2]), 1, 286)) {
         return sendJson(res, 400, {
           error: "invalid_params",
+          code: "invalid_params",
+          status: 400,
           message: `Invalid verse key: ${key}`,
-        });
+        }, { "Cache-Control": "no-store" });
       }
       parsed.push({ surah: Number(m[1]), ayah: Number(m[2]) });
     }
-    // Group consecutive ayahs of the same surah into range fetches.
     parsed.sort((a, b) => a.surah - b.surah || a.ayah - b.ayah);
     const groups = [];
     for (const p of parsed) {
@@ -426,8 +486,11 @@ export default async function handler(req, res) {
     for (const g of groups) {
       const { res: upstream, verses: got } = await fetchRange(cfg, g.surah, g.from, g.to, resolved);
       if (!got) {
-        return sendJson(res, upstream.status === 429 ? 429 : 502, {
+        const status = upstream.status === 429 ? 429 : 502;
+        return sendJson(res, status, {
           error: "qf_upstream_error",
+          code: "qf_upstream_error",
+          status,
           message: `Quran Foundation Content API returned HTTP ${upstream.status}.`,
           environment: cfg.environment,
         }, { "Cache-Control": "no-store" });
@@ -455,14 +518,16 @@ export default async function handler(req, res) {
       mode: "verses-batch",
     }, { "Cache-Control": CACHE_CONTROL, ETag: etag });
   } catch (err) {
-    // Never log secrets or tokens; error class only.
-    console.error("quran proxy error:", err?.message || "unknown");
-    return sendJson(res, 502, {
-      error: "qf_upstream_error",
-      message: "Could not reach the Quran Foundation Content API.",
-      // Non-secret upstream diagnosis: invalid_client = wrong/mismatched
-      // credential pair or prelive pair used with QF_ENV=production;
-      // invalid_scope = scopes not granted to this app.
+    const code = err?.code === "qf_upstream_timeout" ? "qf_upstream_timeout" : "qf_upstream_error";
+    const status = code === "qf_upstream_timeout" ? 504 : 502;
+    console.error("quran proxy error:", redactErrorText(err));
+    return sendJson(res, status, {
+      error: code,
+      code,
+      status,
+      message: code === "qf_upstream_timeout"
+        ? "Quran Foundation Content API timed out."
+        : "Could not reach the Quran Foundation Content API.",
       upstreamStatus: err?.upstreamStatus || null,
       upstreamError: err?.upstreamError || null,
       environment: cfg.environment,

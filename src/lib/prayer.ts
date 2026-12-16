@@ -5,6 +5,7 @@
 // get an explicit error state to localise ("connect to the internet"),
 // plus stale-cache metadata when cached times are shown instead.
 import { kvGet, kvPut } from "./store";
+import { computeLocalPrayerMonth } from "./prayer-calc";
 
 export interface GeoPlace {
   city: string;
@@ -26,6 +27,14 @@ export interface DayTimes {
   hijriMonthName: string;
 }
 
+export type PrayerErrorKind = "offline" | "timeout" | "http" | "parse" | "empty" | "network";
+
+export interface PrayerDiagnostic {
+  kind: PrayerErrorKind;
+  code: string;
+  message: string;
+}
+
 export interface PrayerCache {
   place: GeoPlace;
   method: number;
@@ -33,11 +42,23 @@ export interface PrayerCache {
   timezone: string;
   fetchedAt: string; // ISO instant of the successful fetch
   days: DayTimes[];
+  source?: "api" | "local-calc";
 }
 
 export type PrayerFetchResult =
-  | { status: "ok"; cache: PrayerCache; stale: boolean }
-  | { status: "error"; cache: PrayerCache | null; error: string };
+  | {
+      status: "ok";
+      cache: PrayerCache;
+      stale: boolean;
+      calculatedOffline?: boolean;
+      diagnostic?: PrayerDiagnostic;
+    }
+  | {
+      status: "error";
+      cache: PrayerCache | null;
+      error: string;
+      diagnostic: PrayerDiagnostic;
+    };
 
 export const CALC_METHODS: { id: number; name: string }[] = [
   { id: 1, name: "Karachi" },
@@ -170,26 +191,82 @@ export async function loadPrayerCache(): Promise<PrayerCache | null> {
   return (await kvGet<PrayerCache>(CACHE_KEY)) ?? null;
 }
 
+class PrayerRequestError extends Error {
+  readonly kind: PrayerErrorKind;
+  readonly code: string;
+  constructor(kind: PrayerErrorKind, code: string, message: string) {
+    super(message);
+    this.kind = kind;
+    this.code = code;
+  }
+}
+
+export function classifyPrayerError(err: unknown): PrayerDiagnostic {
+  if (err instanceof PrayerRequestError) {
+    return { kind: err.kind, code: err.code, message: err.message };
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return { kind: "offline", code: "DEVICE_OFFLINE", message: "Device reports offline." };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (err instanceof Error && err.name === "AbortError") {
+    return { kind: "timeout", code: "ALADHAN_TIMEOUT", message: "Prayer API timed out after 10s." };
+  }
+  return {
+    kind: "network",
+    code: "ALADHAN_NETWORK_ERROR",
+    message: msg ? `Prayer API unreachable (${msg}).` : "Prayer API unreachable (DNS/TLS/CORS).",
+  };
+}
+
 async function fetchMonth(
   place: GeoPlace, method: number, school: 0 | 1, year: number, month: number,
   fetchFn: typeof fetch,
 ): Promise<DayTimes[]> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    throw new PrayerRequestError("offline", "DEVICE_OFFLINE", "Device reports offline.");
+  }
   const base = "https://api.aladhan.com/v1";
   const q = `method=${method}&school=${school}`;
   const url = place.latitude != null && place.longitude != null
     ? `${base}/calendar/${year}/${month}?latitude=${place.latitude}&longitude=${place.longitude}&${q}`
     : `${base}/calendarByCity/${year}/${month}?city=${encodeURIComponent(place.city)}&country=${encodeURIComponent(place.country)}&${q}`;
-  const res = await fetchFn(url, { headers: { accept: "application/json" } });
-  if (!res.ok) throw new Error(`Aladhan HTTP ${res.status}`);
-  const body = (await res.json()) as { code?: number; data?: AladhanDay[] };
-  if (body.code !== 200 || !Array.isArray(body.data)) throw new Error("Aladhan bad response");
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      headers: { accept: "application/json" },
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new PrayerRequestError("timeout", "ALADHAN_TIMEOUT", "Prayer API timed out after 10s.");
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new PrayerRequestError("network", "ALADHAN_NETWORK_ERROR", `Prayer API unreachable (${msg}).`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new PrayerRequestError("http", `ALADHAN_HTTP_${res.status}`, `Aladhan API returned HTTP ${res.status}.`);
+  }
+  let body: { code?: number; data?: AladhanDay[] };
+  try {
+    body = (await res.json()) as { code?: number; data?: AladhanDay[] };
+  } catch {
+    throw new PrayerRequestError("parse", "ALADHAN_PARSE_ERROR", "Aladhan API returned invalid JSON.");
+  }
+  if (body.code !== 200 || !Array.isArray(body.data) || body.data.length === 0) {
+    throw new PrayerRequestError("empty", "ALADHAN_EMPTY_DATA", "Aladhan API returned no prayer times.");
+  }
   return body.data.map(parseAladhanDay);
 }
 
 /**
  * Fetch ~30 days (this month + next) when online; on failure return the
- * cached copy flagged stale, or an explicit error when there is no cache.
- * A same-day cache for the same place/method is reused without fetching.
+ * cached copy flagged stale, or fall back to pure-TS local astronomical
+ * calculation (labelled "Calculated offline") when coordinates are known.
  */
 export async function fetchPrayerTimes(
   place: GeoPlace,
@@ -207,6 +284,7 @@ export async function fetchPrayerTimes(
     && cached.place.city === place.city && cached.place.country === place.country
     && cached.days.some((d) => d.date === today);
   if (cacheUsable && !opts.force
+    && cached.source !== "local-calc"
     && dateInTz(new Date(cached.fetchedAt), timezone) === today) {
     return { status: "ok", cache: cached, stale: false };
   }
@@ -220,17 +298,41 @@ export async function fetchPrayerTimes(
     const days = [...a, ...b]
       .filter((d, i, arr) => arr.findIndex((x) => x.date === d.date) === i)
       .sort((x, z) => x.date.localeCompare(z.date));
-    if (!days.some((d) => d.date === today)) throw new Error("Aladhan returned no today");
+    if (!days.some((d) => d.date === today)) {
+      throw new PrayerRequestError("empty", "ALADHAN_NO_TODAY", "Aladhan response omitted today.");
+    }
     const cache: PrayerCache = {
       place, method, school, timezone,
-      fetchedAt: now.toISOString(), days,
+      fetchedAt: now.toISOString(), days, source: "api",
     };
     await kvPut(CACHE_KEY, cache);
     return { status: "ok", cache, stale: false };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (cacheUsable && cached) return { status: "ok", cache: cached, stale: true };
-    return { status: "error", cache: cached, error: message };
+    const diagnostic = classifyPrayerError(err);
+    if (cacheUsable && cached) {
+      return {
+        status: "ok",
+        cache: cached,
+        stale: cached.source !== "local-calc",
+        calculatedOffline: cached.source === "local-calc",
+        diagnostic,
+      };
+    }
+    const localDays = computeLocalPrayerMonth(place, today, timezone, method, school, 30);
+    if (localDays && localDays.length > 0) {
+      const localCache: PrayerCache = {
+        place, method, school, timezone,
+        fetchedAt: now.toISOString(), days: localDays, source: "local-calc",
+      };
+      return {
+        status: "ok",
+        cache: localCache,
+        stale: false,
+        calculatedOffline: true,
+        diagnostic,
+      };
+    }
+    return { status: "error", cache: cached, error: diagnostic.message, diagnostic };
   }
 }
 

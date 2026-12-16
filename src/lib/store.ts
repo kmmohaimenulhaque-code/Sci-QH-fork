@@ -64,6 +64,9 @@ export interface SyncMeta {
   message?: string;
   /** Verse translations cached by the last successful sync (for i18n UI). */
   syncedCount?: number;
+  fetchedCount?: number;
+  validatedCount?: number;
+  cachedCount?: number;
 }
 
 export const DEFAULT_SYNC_META: SyncMeta = { lastSyncAt: null, etag: null, status: "never" };

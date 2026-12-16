@@ -5,7 +5,7 @@ import { t, type LangCode } from "./i18n";
 import {
   DEFAULT_PLACE, dateInTz, detectTimezone, fetchPrayerTimes, ipPlace,
   loadPrayerCache, suggestedMethod,
-  type DayTimes, type GeoPlace, type PrayerCache,
+  type DayTimes, type GeoPlace, type PrayerCache, type PrayerDiagnostic,
 } from "./prayer";
 import {
   armScheduler, buildAnchorSchedule, clearScheduler, isDeepCutDay,
@@ -21,7 +21,9 @@ export interface PrayerNotifyState {
   school: 0 | 1;
   cache: PrayerCache | null;
   stale: boolean;
-  /** True when fetch failed: UI must show the localised connect error. */
+  calculatedOffline: boolean;
+  diagnostic: PrayerDiagnostic | null;
+  /** True when fetch failed and no fallback was available. */
   fetchFailed: boolean;
   fetching: boolean;
   today: DayTimes | null;
@@ -44,6 +46,8 @@ export function usePrayerNotify(
 ): PrayerNotifyState {
   const [cache, setCache] = useState<PrayerCache | null>(null);
   const [stale, setStale] = useState(false);
+  const [calculatedOffline, setCalculatedOffline] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<PrayerDiagnostic | null>(null);
   const [fetchFailed, setFetchFailed] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [permission, setPermission] = useState<PermissionState>(() => notificationPermission());
@@ -89,11 +93,15 @@ export function usePrayerNotify(
       if (result.status === "ok") {
         setCache(result.cache);
         setStale(result.stale);
-        setFetchFailed(result.stale); // stale => show connect-to-refresh notice
+        setCalculatedOffline(Boolean(result.calculatedOffline));
+        setDiagnostic(result.diagnostic ?? null);
+        setFetchFailed(result.stale);
       } else {
         setCache(result.cache);
         setStale(!!result.cache);
-        setFetchFailed(true); // explicit error state, localised in UI
+        setCalculatedOffline(false);
+        setDiagnostic(result.diagnostic);
+        setFetchFailed(true);
       }
     } finally {
       setFetching(false);
@@ -216,7 +224,7 @@ export function usePrayerNotify(
     && progress.completedDates.length >= 1;
 
   return {
-    timezone, place, method, school, cache, stale, fetchFailed, fetching,
+    timezone, place, method, school, cache, stale, calculatedOffline, diagnostic, fetchFailed, fetching,
     today, permission, progress, streak, showFirstCardPrompt,
     refresh, setPlace, enableNotifications, noteCardCompleted,
     dismissFirstCardPrompt: () => setPromptDismissed(true),

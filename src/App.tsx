@@ -13,7 +13,7 @@ import {
   ensureSeeded, getSettings, putEntries, requestPersistentStorage, saveSettings,
   DEFAULT_SETTINGS, type Settings,
 } from "./lib/store";
-import { maybeAutoRefresh } from "./lib/quran";
+import { isNativeWebview, maybeAutoRefresh } from "./lib/quran";
 import {
   applyDocumentLang, fmtNum, isLangCode, persistLang, storedLang, t,
   type LangCode, type MsgKey,
@@ -92,6 +92,21 @@ export default function App() {
     markBootStarted();
     return readFeatureFlags();
   });
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof navigator === "undefined") return;
+    const ua = navigator.userAgent || "";
+    const isAndroidWebView = /Android/i.test(ua) && (/\bwv\b/i.test(ua) || isNativeWebview());
+    if (!isAndroidWebView) return;
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;padding-top:env(safe-area-inset-top, 0px);pointer-events:none;visibility:hidden;";
+    document.body.appendChild(probe);
+    const reported = parseFloat(getComputedStyle(probe).paddingTop || "0") || 0;
+    probe.remove();
+    if (reported <= 0) {
+      document.documentElement.style.setProperty("--android-status-inset", "28px");
+    }
+  }, []);
+
   useEffect(() => {
     const timer = window.setTimeout(() => resetBootFailCount(), 3000);
     return () => window.clearTimeout(timer);
@@ -319,7 +334,7 @@ export default function App() {
             <details className="prayer-pill-compact">
               <summary className="chip">{t(lang, "navSettings")} · Prayer times offline</summary>
               <div className="panel prayer-banner" role="status">
-                <span>{t(lang, "prayerConnectError")}</span>
+                <span>{pn.diagnostic ? `${pn.diagnostic.code}: ${pn.diagnostic.message}` : t(lang, "prayerConnectError")}</span>
                 <a className="btn-outline-gold" href={href.settings}>{t(lang, "navSettings")}</a>
               </div>
             </details>
