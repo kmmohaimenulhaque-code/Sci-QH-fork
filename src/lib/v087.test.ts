@@ -99,7 +99,7 @@ describe("v0.8.7 Top Built-In Color Strip Removal, Wire Picker & Individual Nami
   });
 
   it("version is bumped to 0.8.7 in app version files", () => {
-    expect(APP_VERSION).toBe("0.8.7");
+    expect(APP_VERSION).toBe("0.8.8");
   });
 
   it("topBuiltInColorStripRemoved", () => {
@@ -215,7 +215,7 @@ describe("v0.8.7 Top Built-In Color Strip Removal, Wire Picker & Individual Nami
   });
 
   it("androidSigningAndWorkflowByteIdentical vs v0.8.6 baseline", () => {
-    const out = execFileSync("git", ["diff", "--name-only", "v086-base", "--", ".github/workflows/release.yml", "scripts/configure-android-signing.py", "src-tauri/gen/android"], {
+    const out = execFileSync("git", ["diff", "--name-only", "v0.8.6", "--", ".github/workflows/release.yml", "scripts/configure-android-signing.py", "src-tauri/gen/android"], {
       cwd: ROOT,
       encoding: "utf8",
     }).trim();
