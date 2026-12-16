@@ -105,7 +105,7 @@ describe("v0.8.4 Case Board, Quick Pin Picker & Hyperlinks", () => {
   });
 
   it("version is bumped to 0.8.4", () => {
-    expect(APP_VERSION).toBe("0.8.4");
+    expect(APP_VERSION).toBe("0.8.5");
   });
 
   it("deletePinAtomic removes pin + connected wires in one undoable step", () => {

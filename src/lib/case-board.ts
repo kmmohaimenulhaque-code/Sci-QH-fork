@@ -52,6 +52,7 @@ export interface CasePin {
   title: string;
   subtitle?: string;
   body: string;
+  userNote?: string;
   x: number;
   y: number;
   width?: number;
@@ -481,16 +482,54 @@ export function suggestLocalWireConnections(
   return out;
 }
 
+// --- v0.8.5 QF Pointer Migration (Strip Legacy Hydrated Quran Text on Load & Export) ---
+
+export function isAyahPin(pin: Partial<CasePin> | null | undefined): boolean {
+  if (!pin || typeof pin !== "object") return false;
+  if (pin.sourceRef?.kind === "ayah") return true;
+  if (typeof pin.sourceRef?.canonicalKey === "string" && pin.sourceRef.canonicalKey.startsWith("ayah:")) return true;
+  return pin.kind === "ayah";
+}
+
+export function stripLegacyAyahBody(pin: CasePin): CasePin {
+  if (!pin || typeof pin !== "object") return pin;
+  if (!isAyahPin(pin)) return pin;
+  const key = typeof pin.sourceRef?.canonicalKey === "string" ? pin.sourceRef.canonicalKey : "";
+  const ref = key.startsWith("ayah:") ? key.slice(5) : "";
+  const safeTitle = typeof pin.title === "string" && pin.title.trim() ? pin.title.trim() : (ref ? `Surah ${ref}` : "Ayah");
+  const pointerBody = ref && !safeTitle.includes(ref)
+    ? `${safeTitle} (${ref}) — Quran Foundation pointer`
+    : `${safeTitle} — Quran Foundation pointer`;
+  if (pin.body === pointerBody) return pin;
+  return {
+    ...pin,
+    body: pointerBody,
+  };
+}
+
+export function sanitizeBoardAyahPointers(board: CaseBoard): CaseBoard {
+  if (!board || typeof board !== "object" || !Array.isArray(board.pins)) return board;
+  let changed = false;
+  const nextPins = board.pins.map((p) => {
+    if (!p || typeof p !== "object") return p;
+    const cleaned = stripLegacyAyahBody(p);
+    if (cleaned !== p) changed = true;
+    return cleaned;
+  });
+  return changed ? { ...board, pins: nextPins } : board;
+}
+
 // --- .qcase.zip Export & Zero-Trust Safe Merge ---
 
 export function exportCaseZip(board: CaseBoard, includeAuthorLabels = false): Uint8Array {
+  const ptrSafe = sanitizeBoardAyahPointers(board);
   const sanitizedBoard: CaseBoard = {
-    ...board,
-    pins: board.pins.map((p) => ({
+    ...ptrSafe,
+    pins: ptrSafe.pins.map((p) => ({
       ...p,
       authorLabel: includeAuthorLabels ? p.authorLabel : undefined,
     })),
-    wires: board.wires.map((w) => ({
+    wires: ptrSafe.wires.map((w) => ({
       ...w,
       authorLabel: includeAuthorLabels ? w.authorLabel : undefined,
     })),
@@ -577,12 +616,12 @@ export function importAndVerifyCaseZip(
 
     return {
       ok: true,
-      board: {
+      board: sanitizeBoardAyahPointers({
         ...raw,
         pins: safePins,
         wires: safeWires,
         updatedAt: new Date().toISOString(),
-      },
+      }),
     };
   } catch {
     return { ok: false, error: "Invalid .qcase.zip file." };
@@ -661,8 +700,9 @@ export interface JsonCanvasV1 {
 }
 
 export function exportToObsidianCanvas(board: CaseBoard): JsonCanvasV1 {
+  const ptrSafe = sanitizeBoardAyahPointers(board);
   const nodes: JsonCanvasV1["nodes"] = [
-    ...board.frames.map((f) => ({
+    ...ptrSafe.frames.map((f) => ({
       id: f.id,
       type: "group" as const,
       x: f.x,
@@ -672,7 +712,7 @@ export function exportToObsidianCanvas(board: CaseBoard): JsonCanvasV1 {
       label: f.title,
       color: f.color,
     })),
-    ...board.pins.map((p) => ({
+    ...ptrSafe.pins.map((p) => ({
       id: p.id,
       type: "text" as const,
       x: p.x,
@@ -682,7 +722,7 @@ export function exportToObsidianCanvas(board: CaseBoard): JsonCanvasV1 {
       text: `**${p.title}**\n${p.subtitle ? `_${p.subtitle}_\n` : ""}${p.body}${p.sourceRef ? `\n\nref: ${p.sourceRef.canonicalKey}` : ""}`,
     })),
   ];
-  const edges: JsonCanvasV1["edges"] = board.wires.map((w) => ({
+  const edges: JsonCanvasV1["edges"] = ptrSafe.wires.map((w) => ({
     id: w.id,
     fromNode: w.fromPinId,
     toNode: w.toPinId,
@@ -748,17 +788,18 @@ export function importFromObsidianCanvas(canvas: JsonCanvasV1, title = "Imported
 }
 
 export function exportCaseMarkdown(board: CaseBoard): string {
-  const lines: string[] = [`# ${board.title}`, ""];
-  if (board.honestyBanner) lines.push(`> ${board.honestyBanner}`, "");
+  const ptrSafe = sanitizeBoardAyahPointers(board);
+  const lines: string[] = [`# ${ptrSafe.title}`, ""];
+  if (ptrSafe.honestyBanner) lines.push(`> ${ptrSafe.honestyBanner}`, "");
   lines.push("## Pins", "");
-  for (const p of board.pins) {
+  for (const p of ptrSafe.pins) {
     const badge = p.grade ? ` [${p.grade}]` : "";
     const ref = p.sourceRef ? ` (${p.sourceRef.canonicalKey})` : "";
     lines.push(`- **${p.title}**${badge}${ref}: ${p.body.replace(/\n+/g, " ")}`);
   }
   lines.push("", "## Connections", "");
-  const pinById = new Map(board.pins.map((p) => [p.id, p.title]));
-  for (const w of board.wires) {
+  const pinById = new Map(ptrSafe.pins.map((p) => [p.id, p.title]));
+  for (const w of ptrSafe.wires) {
     lines.push(
       `- ${pinById.get(w.fromPinId) ?? w.fromPinId} -> ${pinById.get(w.toPinId) ?? w.toPinId} [${w.provenance}${w.label ? `: ${w.label}` : ""}]`,
     );
@@ -774,7 +815,7 @@ export function loadCaseBoards(fallbackStarterBoards: CaseBoard[] = []): CaseBoa
     const raw = localStorage.getItem(CASE_BOARDS_STORAGE_KEY);
     if (!raw) return fallbackStarterBoards;
     const parsed = JSON.parse(raw) as CaseBoard[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : fallbackStarterBoards;
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed.map((b) => sanitizeBoardAyahPointers(b)) : fallbackStarterBoards;
   } catch {
     return fallbackStarterBoards;
   }

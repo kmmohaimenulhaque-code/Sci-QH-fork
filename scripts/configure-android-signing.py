@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Idempotent Android Gradle Kotlin DSL (build.gradle.kts) signing & API 35 / 16KB injector.
+"""Idempotent Android Gradle Kotlin DSL (build.gradle.kts) signing & API 36 / 16KB injector.
 
-- Places `import java.io.FileInputStream` and `import java.util.Properties` at the top of the file.
+- Uses pure Kotlin stdlib (`readLines`, `mutableMapOf`) to parse `keystore.properties`
+  with ZERO `java.io.*`, `java.util.*`, or `import java.*` references (avoiding
+  Gradle Kotlin DSL's `Project.java: JavaPluginExtension` receiver shadowing).
 - Guards `keystore.properties` and CI env var fallbacks (names only; never hardcodes secrets)
   so unsigned/debug builds configure cleanly even when no keystore is present.
-- Preserves API 35 (`compileSdk = 35`, `targetSdk = 35`) and 16 KB ELF page alignment
-  (`packaging { jniLibs { useLegacyPackaging = false } }`).
+- Sets API 36 (`compileSdk = 36`, `targetSdk = 36`), `minSdk >= 26`, and 16 KB ELF page
+  alignment (`packaging { jniLibs { useLegacyPackaging = false } }`).
 """
 
 from __future__ import annotations
@@ -15,13 +17,26 @@ import re
 import sys
 
 SIGNING_HEADER = """val keystorePropertiesFile = rootProject.file("keystore.properties")
-val keystoreProperties = java.util.Properties()
+val keystoreProps = mutableMapOf<String, String>()
 if (keystorePropertiesFile.exists()) {
-    java.io.FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+    keystorePropertiesFile.readLines(Charsets.UTF_8).forEach { rawLine ->
+        val line = rawLine.trim()
+        if (line.isNotEmpty() && !line.startsWith("#") && !line.startsWith("!")) {
+            val eq = line.indexOf('=')
+            if (eq > 0) {
+                val k = line.substring(0, eq).trim()
+                val v = line.substring(eq + 1).trim()
+                    .replace("\\\\:", ":")
+                    .replace("\\\\=", "=")
+                    .replace("\\\\\\\\", "\\\\")
+                keystoreProps[k] = v
+            }
+        }
+    }
 }
 val hasReleaseKeystore = keystorePropertiesFile.exists() &&
-    !keystoreProperties.getProperty("storeFile").isNullOrBlank() &&
-    !keystoreProperties.getProperty("keyAlias").isNullOrBlank()
+    !keystoreProps["storeFile"].isNullOrBlank() &&
+    !keystoreProps["keyAlias"].isNullOrBlank()
 val envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 val envKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
 val envStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
@@ -31,10 +46,10 @@ val hasEnvKeystore = !envKeystorePath.isNullOrBlank() && !envKeyAlias.isNullOrBl
 SIGNING_CONFIGS_BLOCK = """    signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
-                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
-                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProps["keyAlias"]
+                keyPassword = keystoreProps["keyPassword"]
+                storeFile = rootProject.file(keystoreProps["storeFile"]!!)
+                storePassword = keystoreProps["storePassword"]
             }
         } else if (hasEnvKeystore) {
             create("release") {
@@ -56,17 +71,15 @@ PACKAGING_16KB_BLOCK = """    packaging {
 def patch_build_gradle_kts(src: str) -> str:
     out = src
 
-    # 1. Fully-qualified java.io.FileInputStream & java.util.Properties avoid Gradle .kts plugins{} import-order issues
-
-    # 2. Inject optional keystore loader before `android {`
+    # 1. Inject pure-Kotlin optional keystore loader before `android {` (no java.* imports)
     if "val keystorePropertiesFile" not in out:
         out = out.replace("android {", SIGNING_HEADER + "\n\nandroid {", 1)
 
-    # 3. Inject optional signingConfigs inside `android {`
+    # 2. Inject optional signingConfigs inside `android {`
     if "signingConfigs {" not in out:
         out = out.replace("android {\n", "android {\n" + SIGNING_CONFIGS_BLOCK + "\n", 1)
 
-    # 4. Wire safe findByName("release") inside getByName("release") {
+    # 3. Wire safe findByName("release") inside getByName("release") {
     if 'signingConfigs.findByName("release")' not in out:
         out = out.replace(
             'getByName("release") {',
@@ -74,13 +87,31 @@ def patch_build_gradle_kts(src: str) -> str:
             1,
         )
 
-    # 5. Retain API 35 & 16 KB ELF alignment
-    out = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 35", out)
-    out = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 35", out)
+    # 4. Enforce API 36 (required by androidx.activity 1.13.0 & androidx.core 1.18.0),
+    #    minSdk >= 26 (required by tauri-android), and 16 KB ELF alignment
+    out = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", out)
+    out = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", out)
+    out = re.sub(
+        r"\bminSdk\s*=\s*(\d+)",
+        lambda m: f"minSdk = {max(26, int(m.group(1)))}",
+        out,
+    )
     if "useLegacyPackaging = false" not in out:
         out = out.replace("android {\n", "android {\n" + PACKAGING_16KB_BLOCK + "\n", 1)
 
     return out
+
+
+def ensure_gradle_properties(gradle_props_path: pathlib.Path) -> None:
+    """Suppress AGP compileSdk 36 warning if Tauri's generated AGP is older than 8.9."""
+    flag = "android.suppressUnsupportedCompileSdk=36"
+    existing = gradle_props_path.read_text(encoding="utf-8") if gradle_props_path.exists() else ""
+    if flag not in existing:
+        sep = "\n" if existing and not existing.endswith("\n") else ""
+        gradle_props_path.write_text(
+            existing + sep + "# Allow API 36 for androidx.activity 1.13.0 / androidx.core 1.18.0\n" + flag + "\n",
+            encoding="utf-8",
+        )
 
 
 def main() -> int:
@@ -92,7 +123,10 @@ def main() -> int:
         return 1
     patched = patch_build_gradle_kts(target.read_text(encoding="utf-8"))
     target.write_text(patched, encoding="utf-8")
-    print(f"Configured Android Gradle signing + API35/16KB in {target}")
+    gradle_props = target.parent.parent / "gradle.properties"
+    if target.parent.parent.exists():
+        ensure_gradle_properties(gradle_props)
+    print(f"Configured Android Gradle signing + API36/minSdk26/16KB in {target}")
     return 0
 
 
